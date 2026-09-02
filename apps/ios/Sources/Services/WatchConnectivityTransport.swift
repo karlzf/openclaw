@@ -4,32 +4,27 @@ import OSLog
 
 private struct WatchConnectivityTransportCallbacks {
     var statusUpdateHandler: (@Sendable (WatchMessagingStatus) -> Void)?
-    var replyHandler: (@Sendable (WatchQuickReplyEvent) -> Void)?
-    var execApprovalResolveHandler: (@Sendable (WatchExecApprovalResolveEvent) -> Void)?
-    var execApprovalSnapshotRequestHandler: (@Sendable (WatchExecApprovalSnapshotRequestEvent) -> Void)?
+    var inboundEventHandler: (@Sendable (WatchMessagingInboundEvent) -> Void)?
 }
 
-private func sendReachableWatchMessage(_ payload: [String: Any], with session: WCSession) async throws {
-    // WatchConnectivity replies arrive on its own queue. Keep this continuation explicitly
-    // nonisolated so Swift 6 does not inherit a caller actor (for example MainActor) into the
-    // Objective-C callback boundary and trap on the reply callback executor check.
-    try await withCheckedThrowingContinuation(isolation: nil) { (continuation: CheckedContinuation<Void, Error>) in
-        session.sendMessage(
+func updateWatchSnapshotApplicationContext(_ payload: [String: Any], with session: WCSession, lock: NSLock) throws {
+    try lock.withLock {
+        let context = WatchMessagingPayloadCodec.encodeSnapshotApplicationContext(
             payload,
-            replyHandler: { _ in
-                continuation.resume(returning: ())
-            },
-            errorHandler: { error in
-                continuation.resume(throwing: error)
-            })
+            merging: session.applicationContext)
+        // The caller may retire while another snapshot holds this lock.
+        try Task.checkCancellation()
+        try session.updateApplicationContext(context)
     }
 }
 
 final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
-    private nonisolated static let logger = Logger(subsystem: "ai.openclaw", category: "watch.messaging")
+    private nonisolated static let logger = Logger(subsystem: "ai.openclawfoundation.app", category: "watch.messaging")
 
     private let session: WCSession?
+    private let activationGate = WatchSessionActivationGate()
     private let callbacksLock = NSLock()
+    private let snapshotContextLock = NSLock()
     private var callbacks = WatchConnectivityTransportCallbacks()
 
     override init() {
@@ -41,7 +36,6 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
         super.init()
         if let session = self.session {
             session.delegate = self
-            session.activate()
         }
     }
 
@@ -49,20 +43,8 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
         WCSession.isSupported()
     }
 
-    nonisolated static func currentStatusSnapshot() -> WatchMessagingStatus {
-        guard WCSession.isSupported() else {
-            return WatchMessagingStatus(
-                supported: false,
-                paired: false,
-                appInstalled: false,
-                reachable: false,
-                activationState: "unsupported")
-        }
-        return self.status(for: WCSession.default)
-    }
-
     func status() async -> WatchMessagingStatus {
-        await self.ensureActivated()
+        try? await self.ensureActivated()
         return self.currentStatusSnapshot()
     }
 
@@ -82,73 +64,80 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
         self.updateCallbacks { $0.statusUpdateHandler = handler }
     }
 
-    func setReplyHandler(_ handler: (@Sendable (WatchQuickReplyEvent) -> Void)?) {
-        self.updateCallbacks { $0.replyHandler = handler }
+    func setInboundEventHandler(_ handler: (@Sendable (WatchMessagingInboundEvent) -> Void)?) {
+        self.updateCallbacks { $0.inboundEventHandler = handler }
     }
 
-    func setExecApprovalResolveHandler(_ handler: (@Sendable (WatchExecApprovalResolveEvent) -> Void)?) {
-        self.updateCallbacks { $0.execApprovalResolveHandler = handler }
-    }
-
-    func setExecApprovalSnapshotRequestHandler(
-        _ handler: (@Sendable (WatchExecApprovalSnapshotRequestEvent) -> Void)?)
-    {
-        self.updateCallbacks { $0.execApprovalSnapshotRequestHandler = handler }
+    func activate() {
+        guard let session = self.session else { return }
+        self.beginActivation(session)
     }
 
     func sendPayload(_ payload: [String: Any]) async throws -> WatchNotificationSendResult {
-        await self.ensureActivated()
-        let session = try self.requireReadySession()
-        if session.isReachable {
-            do {
-                try await sendReachableWatchMessage(payload, with: session)
-                return WatchNotificationSendResult(
-                    deliveredImmediately: true,
-                    queuedForDelivery: false,
-                    transport: "sendMessage")
-            } catch {
-                Self.logger.error("watch sendMessage failed: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-
-        _ = session.transferUserInfo(payload)
-        return WatchNotificationSendResult(
-            deliveredImmediately: false,
-            queuedForDelivery: true,
-            transport: "transferUserInfo")
+        try await self.sendPayload(payload, isSnapshot: false)
     }
 
     func sendSnapshotPayload(_ payload: [String: Any]) async throws -> WatchNotificationSendResult {
-        await self.ensureActivated()
-        let session = try self.requireReadySession()
-        if session.isReachable {
-            do {
+        try await self.sendPayload(payload, isSnapshot: true)
+    }
+
+    private func sendPayload(
+        _ payload: [String: Any],
+        isSnapshot: Bool) async throws -> WatchNotificationSendResult
+    {
+        try await Self.deliverPayload(
+            prepareSession: {
+                try await self.ensureActivated()
+                return try self.requireReadySession()
+            },
+            sendImmediately: { session in
+                guard session.isReachable else { return false }
                 try await sendReachableWatchMessage(payload, with: session)
+                return true
+            },
+            enqueue: { session in
+                if isSnapshot {
+                    do {
+                        try updateWatchSnapshotApplicationContext(
+                            payload,
+                            with: session,
+                            lock: self.snapshotContextLock)
+                        return "applicationContext"
+                    } catch {
+                        Self.logger.error(
+                            "watch updateApplicationContext failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                }
+                try Task.checkCancellation()
+                _ = session.transferUserInfo(payload)
+                return "transferUserInfo"
+            })
+    }
+
+    static func deliverPayload<Session>(
+        prepareSession: () async throws -> Session,
+        sendImmediately: (Session) async throws -> Bool,
+        enqueue: (Session) throws -> String) async throws -> WatchNotificationSendResult
+    {
+        let session = try await prepareSession()
+        // Activation may outlive its caller; only a live request may start a transfer.
+        try Task.checkCancellation()
+        do {
+            if try await sendImmediately(session) {
                 return WatchNotificationSendResult(
                     deliveredImmediately: true,
                     queuedForDelivery: false,
                     transport: "sendMessage")
-            } catch {
-                Self.logger.error(
-                    "watch snapshot sendMessage failed: \(error.localizedDescription, privacy: .public)")
             }
-        }
-
-        do {
-            try session.updateApplicationContext(payload)
-            return WatchNotificationSendResult(
-                deliveredImmediately: false,
-                queuedForDelivery: true,
-                transport: "applicationContext")
         } catch {
-            Self.logger.error(
-                "watch updateApplicationContext failed: \(error.localizedDescription, privacy: .public)")
-            _ = session.transferUserInfo(payload)
-            return WatchNotificationSendResult(
-                deliveredImmediately: false,
-                queuedForDelivery: true,
-                transport: "transferUserInfo")
+            Self.logger.error("watch sendMessage failed: \(error.localizedDescription, privacy: .public)")
         }
+        // A failed interactive attempt has not admitted a new background transfer.
+        try Task.checkCancellation()
+        return try WatchNotificationSendResult(
+            deliveredImmediately: false,
+            queuedForDelivery: true,
+            transport: enqueue(session))
     }
 
     private func updateCallbacks(_ update: (inout WatchConnectivityTransportCallbacks) -> Void) {
@@ -167,6 +156,9 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
         guard let session = self.session else {
             throw WatchMessagingError.unsupported
         }
+        guard session.activationState == .activated else {
+            throw WatchSessionActivationError.failed("session stayed inactive")
+        }
         let snapshot = Self.status(for: session)
         guard snapshot.paired else {
             throw WatchMessagingError.notPaired
@@ -177,18 +169,20 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
         return session
     }
 
-    private func ensureActivated() async {
+    private func beginActivation(_ session: WCSession) {
+        if self.activationGate.beginActivation() {
+            session.activate()
+        }
+    }
+
+    private func ensureActivated() async throws {
         guard let session = self.session else { return }
         if session.activationState == .activated {
+            self.activationGate.complete(activated: true, errorDescription: nil)
             return
         }
-        session.activate()
-        for _ in 0..<8 {
-            if session.activationState == .activated {
-                return
-            }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-        }
+        self.beginActivation(session)
+        try await self.activationGate.waitUntilActivated()
     }
 
     private func emitStatusUpdate(_ snapshot: WatchMessagingStatus) {
@@ -200,26 +194,8 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
         }
     }
 
-    private func emitReply(_ event: WatchQuickReplyEvent) {
-        guard let handler = self.callbacksSnapshot().replyHandler else {
-            return
-        }
-        Task { @MainActor in
-            handler(event)
-        }
-    }
-
-    private func emitExecApprovalResolve(_ event: WatchExecApprovalResolveEvent) {
-        guard let handler = self.callbacksSnapshot().execApprovalResolveHandler else {
-            return
-        }
-        Task { @MainActor in
-            handler(event)
-        }
-    }
-
-    private func emitExecApprovalSnapshotRequest(_ event: WatchExecApprovalSnapshotRequestEvent) {
-        guard let handler = self.callbacksSnapshot().execApprovalSnapshotRequestHandler else {
+    private func emitInboundEvent(_ event: WatchMessagingInboundEvent) {
+        guard let handler = self.callbacksSnapshot().inboundEventHandler else {
             return
         }
         Task { @MainActor in
@@ -228,12 +204,14 @@ final class WatchConnectivityTransport: NSObject, @unchecked Sendable {
     }
 
     private nonisolated static func status(for session: WCSession) -> WatchMessagingStatus {
-        WatchMessagingStatus(
+        let activationState = session.activationState
+        let isActivated = activationState == .activated
+        return WatchMessagingStatus(
             supported: true,
-            paired: session.isPaired,
-            appInstalled: session.isWatchAppInstalled,
-            reachable: session.isReachable,
-            activationState: self.activationStateLabel(session.activationState))
+            paired: isActivated && session.isPaired,
+            appInstalled: isActivated && session.isWatchAppInstalled,
+            reachable: isActivated && session.isReachable,
+            activationState: self.activationStateLabel(activationState))
     }
 
     private nonisolated static func activationStateLabel(_ state: WCSessionActivationState) -> String {
@@ -256,6 +234,9 @@ extension WatchConnectivityTransport: WCSessionDelegate {
         activationDidCompleteWith activationState: WCSessionActivationState,
         error: (any Error)?)
     {
+        self.activationGate.complete(
+            activated: activationState == .activated,
+            errorDescription: error?.localizedDescription)
         GatewayDiagnostics.log(
             "watch messaging: activation complete "
                 + "state=\(Self.activationStateLabel(activationState)) "
@@ -269,33 +250,33 @@ extension WatchConnectivityTransport: WCSessionDelegate {
         self.emitStatusUpdate(Self.status(for: session))
     }
 
-    func sessionDidBecomeInactive(_: WCSession) {}
+    func sessionDidBecomeInactive(_ session: WCSession) {
+        GatewayDiagnostics.log("watch messaging: session became inactive")
+        self.emitStatusUpdate(Self.status(for: session))
+    }
 
     func sessionDidDeactivate(_ session: WCSession) {
         GatewayDiagnostics.log("watch messaging: session did deactivate; reactivating")
-        session.activate()
+        self.activationGate.reset()
+        self.beginActivation(session)
+        self.emitStatusUpdate(Self.status(for: session))
+    }
+
+    func sessionWatchStateDidChange(_ session: WCSession) {
+        GatewayDiagnostics.log(
+            "watch messaging: watch state changed "
+                + "paired=\(session.isPaired) installed=\(session.isWatchAppInstalled)")
         self.emitStatusUpdate(Self.status(for: session))
     }
 
     func session(_: WCSession, didReceiveMessage message: [String: Any]) {
         let type = (message["type"] as? String) ?? "unknown"
         GatewayDiagnostics.log("watch messaging: didReceiveMessage type=\(type)")
-        if let event = WatchMessagingPayloadCodec.parseQuickReplyPayload(message, transport: "sendMessage") {
-            self.emitReply(event)
-            return
-        }
-        if let event = WatchMessagingPayloadCodec.parseExecApprovalResolvePayload(
+        if let event = WatchMessagingPayloadCodec.parseInboundPayload(
             message,
             transport: "sendMessage")
         {
-            self.emitExecApprovalResolve(event)
-            return
-        }
-        if let event = WatchMessagingPayloadCodec.parseExecApprovalSnapshotRequestPayload(
-            message,
-            transport: "sendMessage")
-        {
-            self.emitExecApprovalSnapshotRequest(event)
+            self.emitInboundEvent(event)
         }
     }
 
@@ -306,52 +287,25 @@ extension WatchConnectivityTransport: WCSessionDelegate {
     {
         let type = (message["type"] as? String) ?? "unknown"
         GatewayDiagnostics.log("watch messaging: didReceiveMessageWithReply type=\(type)")
-        if let event = WatchMessagingPayloadCodec.parseQuickReplyPayload(message, transport: "sendMessage") {
-            replyHandler(["ok": true])
-            self.emitReply(event)
-            return
-        }
-        if let event = WatchMessagingPayloadCodec.parseExecApprovalResolvePayload(
+        guard let event = WatchMessagingPayloadCodec.parseInboundPayload(
             message,
             transport: "sendMessage")
-        {
-            replyHandler(["ok": true])
-            self.emitExecApprovalResolve(event)
+        else {
+            replyHandler(["ok": false, "error": "unsupported_payload"])
             return
         }
-        if let event = WatchMessagingPayloadCodec.parseExecApprovalSnapshotRequestPayload(
-            message,
-            transport: "sendMessage")
-        {
-            replyHandler(["ok": true])
-            self.emitExecApprovalSnapshotRequest(event)
-            return
-        }
-        replyHandler(["ok": false, "error": "unsupported_payload"])
+        replyHandler(["ok": true])
+        self.emitInboundEvent(event)
     }
 
     func session(_: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
         let type = (userInfo["type"] as? String) ?? "unknown"
         GatewayDiagnostics.log("watch messaging: didReceiveUserInfo type=\(type)")
-        if let event = WatchMessagingPayloadCodec.parseQuickReplyPayload(
+        if let event = WatchMessagingPayloadCodec.parseInboundPayload(
             userInfo,
             transport: "transferUserInfo")
         {
-            self.emitReply(event)
-            return
-        }
-        if let event = WatchMessagingPayloadCodec.parseExecApprovalResolvePayload(
-            userInfo,
-            transport: "transferUserInfo")
-        {
-            self.emitExecApprovalResolve(event)
-            return
-        }
-        if let event = WatchMessagingPayloadCodec.parseExecApprovalSnapshotRequestPayload(
-            userInfo,
-            transport: "transferUserInfo")
-        {
-            self.emitExecApprovalSnapshotRequest(event)
+            self.emitInboundEvent(event)
         }
     }
 
