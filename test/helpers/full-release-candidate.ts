@@ -38,6 +38,7 @@ export function fullReleaseCandidateRequestInput(overrides: Record<string, unkno
     upgradeSurvivorScenarios: "reported-issues",
     allowFrozenTargetScenarioOmissions: false,
     allowUnreleasedChangelog: false,
+    packagePublished: false,
     sharedImagePolicy: "no-push-artifact",
     ...overrides,
   };
@@ -118,6 +119,16 @@ export function fullReleaseCandidateManifestFixture(
       archiveSha256: "3".repeat(64),
       packageSha256: "e".repeat(64),
     },
+  };
+}
+
+export function packageOnlyManifestFixture(overrides: Record<string, unknown> = {}) {
+  const manifest = fullReleaseCandidateManifestFixture({ ...overrides, packageOnly: true });
+  return {
+    ...manifest,
+    preparation: { ...manifest.preparation, requiredPrepublishPluginPackages: [] },
+    prepublishPluginRegistry: null,
+    sharedImage: null,
   };
 }
 

@@ -3,83 +3,49 @@ summary: "CLI reference for `openclaw transcripts` (list, show, and export store
 read_when:
   - You want to read stored transcript summaries from the terminal
   - You need the path to a transcripts markdown summary
-  - You are debugging the core transcripts storage layout
+  - You want an agent or the Control UI to read past meeting notes
+  - You want to browse meetings or configure capture in the Control UI
 title: "Transcripts CLI"
 ---
 
 # `openclaw transcripts`
 
-Inspector and export command for durable meeting transcripts. Google Meet,
-Microsoft Teams, and Zoom browser participants capture notes automatically;
-the `transcripts` agent tool also supports provider capture and manual import.
+Read and export stored meeting transcripts and notes.
 
-Canonical transcript state lives in the shared SQLite database at
-`$OPENCLAW_STATE_DIR/state/openclaw.sqlite`. `show` and `path` explicitly
-materialize user-facing artifacts under the state directory:
-
-```text
-$OPENCLAW_STATE_DIR/transcripts/YYYY-MM-DD/<session>/
-  metadata.json
-  transcript.jsonl
-  summary.json
-  summary.md
-```
-
-These files are exports, not a second runtime store. OpenClaw does not read them
-back during capture, summarization, or listing. Default state directory is
-`~/.openclaw`; override with `OPENCLAW_STATE_DIR`. The date directory comes
-from the session start time; the session directory is a filesystem-safe slug
-derived from the session id.
+Meeting capture is on by default. [Google Meet](/plugins/google-meet),
+[Microsoft Teams](/plugins/teams-meetings), [Slack huddles](/plugins/slack-huddles),
+and [Zoom](/plugins/zoom-meetings) meetings that OpenClaw joins are captured
+automatically. To turn capture off, see [Configuration](#configuration).
 
 ## Commands
+
+For `path`, choose at most one of `--dir`, `--metadata`, or `--transcript`.
+Combining them exits with status `1` without exporting files.
 
 ```bash
 openclaw transcripts list
 openclaw transcripts show <session>
-openclaw transcripts show YYYY-MM-DD/<session>
-openclaw transcripts path <session>
-openclaw transcripts path YYYY-MM-DD/<session>
+openclaw transcripts show 2026-05-22/standup
 openclaw transcripts path <session> --dir
-openclaw transcripts path <session> --metadata
-openclaw transcripts path <session> --transcript
-openclaw transcripts list --json
-openclaw transcripts show <session> --json
-openclaw transcripts path <session> --json
 ```
 
-| Command                       | Description                                          |
-| ----------------------------- | ---------------------------------------------------- |
-| `list`                        | List stored sessions.                                |
-| `show <session>`              | Print and materialize `summary.md`.                  |
-| `path <session>`              | Materialize and print the `summary.md` path.         |
-| `path <session> --dir`        | Materialize all artifacts and print their directory. |
-| `path <session> --metadata`   | Materialize and print `metadata.json`.               |
-| `path <session> --transcript` | Materialize and print `transcript.jsonl`.            |
-| `--json`                      | Print machine-readable output (any subcommand).      |
+| Command                       | Description                                   |
+| ----------------------------- | --------------------------------------------- |
+| `list`                        | List stored sessions.                         |
+| `show <session>`              | Print the notes and export `summary.md`.      |
+| `path <session>`              | Export `summary.md` and print its path.       |
+| `path <session> --dir`        | Export all files and print their directory.   |
+| `path <session> --metadata`   | Export `metadata.json` and print its path.    |
+| `path <session> --transcript` | Export `transcript.jsonl` and print its path. |
+| `--json`                      | Machine-readable output, for any subcommand.  |
 
-Use the selector printed by `list` to address an exact capture. An existing
-canonical selector takes priority over a raw session ID with the same text.
-Otherwise, `show` and `path` accept `YYYY-MM-DD/<raw-session-id>`, keeping the
-entire suffix literal, including punctuation and slashes. For example:
+`<session>` is the selector printed by `list`, such as `2026-05-22/standup`. A raw
+session ID also works when only one capture matches. If several match, `show` and
+`path` print recent dated selectors and exit with status `1`. Run `openclaw transcripts list`
+for all dates. Both commands also exit with status `1` if the session or its summary is missing.
 
-```bash
-openclaw transcripts show '2026-05-22/notes: room/one'
-```
-
-If neither qualified form finds a capture, the complete input is matched as a
-literal raw session ID or export slug, case-sensitively. A date-like prefix in
-a raw ID does not prevent this lookup. Multiple matches require a dated
-selector; no raw ID is sanitized to choose a capture. Default session IDs
-include a timestamp and random suffix; give a session a fixed ID only when
-that ID is unique within the day.
-
-If the filesystem-safe export name exceeds 255 bytes, OpenClaw shortens it
-to a prefix plus a deterministic SHA-256 hash of the complete original session
-ID. Only the derived export name and its selector change; the raw session ID,
-provider stop handle, and stored notes stay intact. Names that already fit
-remain unchanged. Use the selector printed by `list` for the shortened name.
-For existing sessions with oversized stored names, run `openclaw doctor --fix`
-to repair their derived selectors without changing stored notes.
+If names are too long for the file system, `openclaw doctor --fix` repairs their
+selectors.
 
 ## Output
 
@@ -90,153 +56,152 @@ summary path.
 2026-05-22/standup  2026-05-22T09:00:00.000Z  Weekly standup  /Users/user/.openclaw/transcripts/2026-05-22/standup/summary.md
 ```
 
-The selector is the safest value to pass back to `show` or `path`.
-
-## Tool selectors
-
-The `transcripts` tool returns both the unchanged raw `sessionId` and a canonical
-`selector` from start, import, stop, and summarize. Authorized `status` results
-include selectors for active captures and entries awaiting finalization. Its
-model-facing text shows up to three complete selectors, prioritizing captures
-awaiting finalization and reporting any omitted count. Structured status details
-retain the full authorized list. Prefer `selector` for subsequent stop or
-summarize calls:
-
-```json validate=false
-{ "action": "summarize", "selector": "2026-05-22/notes-room-one" }
-```
-
-Stop and summarize require exactly one of `selector` or `sessionId`. Other
-actions reject `selector`; start and import continue to accept raw IDs through
-`sessionId`. Explicit `selector` input accepts canonical selectors and the
-historical date/raw-ID form above, but never falls back to the whole input as a
-raw ID.
-
-Legacy `sessionId` input considers qualified and raw/slug meanings together. If
-they identify different captures, the tool reports ambiguity without listing
-candidate details. This stays ambiguous after a capture ends. Use a selector
-returned by start, import, or authorized status, or inspect `openclaw transcripts
-list` locally and pass the desired value in the `selector` field. Both sides of
-a raw-ID/selector collision remain addressable by their own canonical selector.
-
-Without a conflicting qualified meaning or a different raw-ID/slug candidate,
-legacy `sessionId` selects the current exact raw-ID capture for both stop and
-summarize, even when historical captures reuse that ID. With no current capture,
-repeated historical IDs require a dated selector. An explicit selector for an
-older capture does not stop its newer same-ID sibling.
-
-## JSON output
-
-`list --json` returns objects with `sessionId`, `selector`, `date`, `title`,
-`startedAt`, `stoppedAt`, `source`, `path`, `summaryPath`, `hasSummary`.
-Stored meeting source URLs contain only the origin and path; query strings,
-fragments, and embedded credentials are removed before persistence.
-
-`show --json` returns the stored session metadata, selector, session
-directory, summary path, and summary Markdown text.
-
-`path --json` returns the selected path and whether that artifact could be
-materialized. Metadata and transcript exports always exist for a stored
-session; a summary path reports `exists: false` until the session has a summary.
-
-## Many sessions per day
-
-Sessions group by date, then by session id. Ten meetings on one day become
-ten sibling folders:
+Transcripts are stored in SQLite at `$OPENCLAW_STATE_DIR/state/openclaw.sqlite`.
+`show` and `path` write copies here:
 
 ```text
-~/.openclaw/transcripts/2026-05-22/
-  transcript-2026-05-22T09-00-00-000Z-a1b2c3d4/
-  transcript-2026-05-22T10-30-00-000Z-b2c3d4e5/
-  standup/
+$OPENCLAW_STATE_DIR/transcripts/YYYY-MM-DD/<session>/
+  metadata.json
+  transcript.jsonl
+  summary.json
+  summary.md
 ```
 
-Use default generated ids for automation. Use a fixed id like `standup` only
-when it will not repeat on the same date.
+These files are exports. Editing or deleting them does not change the stored
+meeting.
 
-## Missing summaries
+### JSON output
 
-The tool's `status` action lists active capture subscriptions, not historical
-notes. When a provider ends or replaces a subscription, OpenClaw records
-`stoppedAt` and stores its summary; the transcript remains available to `list`,
-`show`, and the tool's `summarize` action. A temporary transport disconnect does
-not end a subscription. Stopping historical notes does not stop a newer capture
-or change the recorded stop time.
+- `list --json`: `sessionId`, `selector`, `date`, `title`, `startedAt`,
+  `stoppedAt`, `source`, `path`, `summaryPath`, `hasSummary`.
+- `show --json`: session metadata, selector, directory, summary path, and summary
+  text.
+- `path --json`: the path and whether the file exists. A summary has
+  `exists: false` until notes are saved.
 
-Provider-driven completion stores the summary without exporting files. Explicit
-tool stop, import, summarize, and configured auto-start shutdown also attempt to
-materialize `summary.md`.
-If terminal persistence fails, `status` reports the ended capture under
-`pendingFinalization`, separately from active captures. Use the tool's `stop`
-action for that session to retry persistence without stopping the provider again.
+## Read transcripts in the Control UI
 
-A session can appear in `list` without a summary while capture is still active,
-if a provider failed during stop, or if metadata was stored before any utterances
-arrived.
+Open the sidebar's pencil menu (**Edit pinned items**) and choose **Meetings**, or
+go to `/meetings`. See [Control UI](/web/control-ui/settings#meetings-page).
 
-Use `path <session> --transcript` to inspect the raw append-only transcript,
-or run the `transcripts` tool's `summarize` action to regenerate the Markdown
-summary.
+- Search covers titles, session and source IDs, notes, and transcript text. You can
+  filter by provider, account, agent, and start date (UTC).
+- Each meeting has a **Summary** and a **Transcript** tab. Opening a meeting without
+  notes generates them if you have write access.
+- **Download Markdown** and **Download JSONL** work up to 4 MiB. For larger
+  meetings, run `openclaw transcripts path <session> --dir` on the Gateway host.
 
-Summaries are saved in SQLite before optional artifact export. If export fails,
-the saved summary remains available even when `summary.md` is missing. Configured
-auto-start captures log warnings during shutdown for failed exports or provider
-stop errors. Correct the export destination problem, then run
-`openclaw transcripts path <session>` or `openclaw transcripts show <session>`
-to retry the export; an intended path in a warning is not proof of an exported file.
+Reading needs `operator.read` and permission to read the shared archive. Changing
+capture settings needs `operator.admin`.
 
-Historical sessions without complete account-owner metadata remain on a local
-recovery path. Recover an agent-owned row with a local turn for that agent; a row
-with no agent attribution requires a local main-agent turn. Sources without
-account binding retain main-agent access across their normal surfaces. Missing
-providers, partial owner metadata, and accountless historical sources also stay
-on this local recovery path.
+<a id="missing-summaries"></a>
+
+## How notes are made
+
+During a meeting, notes are updated about every five minutes when there is new
+speech. Final notes are saved when capture stops. They include an overview,
+participants, decisions, action items, risks, and the transcript.
+
+Notes use the agent's utility model, then its primary model. If no model works,
+OpenClaw saves simpler rule-based notes. Notes saved during a Gateway shutdown are
+also rule-based. The model reads at most 48,000 characters, so the middle of a long
+meeting can be missing from its notes. The full transcript is always kept.
+
+To regenerate notes, ask an agent to use the `transcripts` tool's `summarize`
+action.
+
+If a session has no summary, it is still active, no speech was captured, or the
+provider failed while stopping. Check the transcript with
+`openclaw transcripts path <session> --transcript`.
+
+If an export fails, fix the destination and run `show` or `path` again. The stored
+notes are safe.
+
+For an old session that belongs to no account, or whose provider was removed, run
+a local agent turn:
 
 ```bash
 openclaw agent --agent <owning-agent-or-main> --local --message \
   "Use transcripts summarize for session <session>."
 ```
 
-## Upgrading the legacy file store
+<a id="tool-selectors"></a>
 
-OpenClaw releases that predate the SQLite store wrote canonical runtime state
-directly beneath `$OPENCLAW_STATE_DIR/transcripts/`. Run:
+## Agent tool
 
-```bash
-openclaw doctor --fix
+Agents use the `transcripts` tool to read past meetings and to start, stop, or
+import captures. Operators can read all meetings on the Gateway. People on a
+channel can read only what that channel's provider allows; for Discord voice, that
+is their own server.
+
+| Parameter                                                                | Used by                     | Notes                                                                          |
+| ------------------------------------------------------------------------ | --------------------------- | ------------------------------------------------------------------------------ |
+| `action`                                                                 | all                         | Required. `list`, `show`, `status`, `start`, `stop`, `import`, or `summarize`. |
+| `title`, `providerId`, `accountId`, `guildId`, `channelId`, `meetingUrl` | `start`, `import`           | `providerId` defaults to `manual-transcript`                                   |
+| `sessionId`                                                              | `start`, `import`           | Optional fixed ID; must be unique within the day                               |
+| `transcript`, `speakerLabel`                                             | `import`                    | `transcript` is required                                                       |
+| `selector` or `sessionId`                                                | `stop`, `summarize`, `show` | Never both; prefer `selector`                                                  |
+| `limit`, `offset`                                                        | `list`                      | `limit` 1-50, default 20                                                       |
+
+```json validate=false
+{ "action": "show", "selector": "2026-05-22/notes-room-one" }
 ```
 
-Doctor imports the complete legacy tree into SQLite, verifies row counts and
-ordering, records migration receipts, and moves the verified source tree to a
-timestamped `transcripts.migrated-*` archive. Runtime commands do not fall back
-to the legacy files. Keep the archive until you have verified the imported
-sessions and any exports you rely on.
+- `list` checks at most 200 meetings per call. When `details.nextOffset` is
+  present, call again with it as `offset`, even if the page was empty.
+- `show` returns at most 12,000 characters. Use the CLI for the full notes.
+- `status` lists active captures. It does not prove that audio is being recorded. For a capture under `pendingFinalization` or with
+  `cleanupPending: true`, call `stop` again.
+
+## Gateway and Control UI reads
+
+| Method                  | Parameters                                                                                                                                             | Result                                                                                                                 |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| `transcripts.list`      | Optional `limit` (1–200, default 50), `cursor`, `query`, exact `providerId`/`accountId`/`agentId`, and `startedAfter`/`startedBefore` date-time bounds | Newest-first `sessions` and `nextCursor`.                                                                              |
+| `transcripts.get`       | Required `selector`; optional `includeUtterances`, `limit` (1–100, default 50), `cursor`, and utterance `query`                                        | One `session`, stored `summary`, optional `utterances`, and `nextCursor`.                                              |
+| `transcripts.summarize` | Required `selector`                                                                                                                                    | Generates missing notes and returns the same `session` and `summary` shape. Existing notes are kept.                   |
+| `transcripts.export`    | Required `selector` and `format` (`markdown` or `jsonl`)                                                                                               | A base64-encoded file with `filename`, `mimeType`, and `sizeBytes`. Limited to 4 MiB.                                  |
+| `transcripts.status`    | None                                                                                                                                                   | Capture enablement, provider availability, configured-source health, active captures, and the latest saved transcript. |
+
+Read methods need `operator.read`; `transcripts.summarize` needs `operator.write`.
+Any reader can see all meetings on the Gateway, and an agent filter does not limit
+access. Use separate Gateways when readers must be isolated.
+
+- `startedAfter` is inclusive and `startedBefore` is exclusive.
+- A cursor is valid only for the same query and filters. A null `nextCursor` means
+  the end.
+- `transcripts.get` returns utterances only with `includeUtterances: true`. Pass
+  `limit` to page through complete text. Without `limit`, `cursor`, or `query` you
+  get the latest 2,000 utterances, each cut to 4,000 characters.
+- List, status, and paged responses are limited to 1 MiB.
+- Pages and JSONL use the order in which speech arrived. Markdown is sorted by
+  speech time.
+- Browser and RPC exports leave out private provider metadata and file paths. Meeting
+  URLs keep only the origin and path.
+
+See [Gateway protocol](/gateway/protocol).
 
 ## Configuration
 
-Meeting transcript capture is enabled by default. To opt out globally:
+Edit these settings in **Settings → Communications → Meeting capture**, or in the
+config file. They apply without a Gateway restart.
 
-```json
-{
-  "transcripts": {
-    "enabled": false
-  }
-}
-```
+| Key                     | Type    | Default | Description                                                                                      |
+| ----------------------- | ------- | ------- | ------------------------------------------------------------------------------------------------ |
+| `transcripts.enabled`   | boolean | `true`  | Automatic meeting notes, the `transcripts` tool, and auto-start sources. `false` stores nothing. |
+| `transcripts.autoStart` | array   | none    | Sources to capture without joining a meeting first.                                              |
 
-- `enabled` (default `true`): enable automatic meeting notes, the transcripts
-  tool, and configured auto-start sources. Set it to `false` when meeting
-  notes should not be persisted on the host. An explicitly requested meeting
-  `transcribe` mode keeps its existing bounded live-caption tail, but does not
-  write durable rows while this setting is false.
-  Configure auto-start sources with `transcripts.autoStart`. Each entry is
-  enabled by being present; omit an entry to disable that source. `discord-voice`
-  is the bundled auto-start-capable source and requires `guildId` and
-  `channelId`. When exactly one configured Discord account has credentials and
-  voice enabled, OpenClaw selects it automatically. When multiple accounts are
-  voice-capable, OpenClaw selects a capable `channels.discord.defaultAccount`.
-  Otherwise, set `accountId` to the corresponding key under
-  `channels.discord.accounts`; an omitted account is rejected as ambiguous:
+Fields of an `autoStart` entry:
+
+| Field          | Default           | Description                                                                                         |
+| -------------- | ----------------- | --------------------------------------------------------------------------------------------------- |
+| `providerId`   | required          | `discord-voice` is the bundled source that supports auto-start.                                     |
+| `guildId`      | required, Discord | Discord server ID.                                                                                  |
+| `channelId`    | required, Discord | Discord voice channel ID.                                                                           |
+| `accountId`    | see below         | Key under `channels.discord.accounts`.                                                              |
+| `title`        | none              | Meeting title.                                                                                      |
+| `sessionId`    | generated         | Fixed ID. Ignored with `whenOccupied`.                                                              |
+| `whenOccupied` | `false`           | `false` captures from Gateway start until stopped. `true` captures one meeting per occupied period. |
 
 ```json
 {
@@ -247,14 +212,44 @@ Meeting transcript capture is enabled by default. To opt out globally:
         "providerId": "discord-voice",
         "accountId": "work",
         "guildId": "1234567890",
-        "channelId": "2345678901"
+        "channelId": "2345678901",
+        "whenOccupied": true
       }
     ]
   }
 }
 ```
 
-The meeting provider ids are `google-meet`, `teams`, and `zoom`. Their aliases
-are `googlemeet`/`meet`, `teams-meetings`/`microsoft-teams`/`msteams`, and
-`zoom-meetings`, respectively. Meeting providers attach to an already-active
-meeting bot session; normal meeting joins do not need an `autoStart` entry.
+You can omit `accountId` when only one Discord account has voice enabled, or when
+`channels.discord.defaultAccount` names an account that has it. Otherwise the entry
+is rejected.
+
+With `whenOccupied: true`:
+
+- Bots do not count. Capture stops 30 seconds after the last person leaves.
+- If someone returns within 10 minutes of the stop, the same meeting continues.
+- Use one entry per Discord account and server. A bot can be in only one voice
+  channel per server, so later entries are skipped with a warning.
+
+See [Discord meeting notes](/channels/discord/voice-transcripts#meeting-notes) for
+a listen-only setup.
+
+The meeting provider IDs are `google-meet`, `teams`, `slack-huddle`, and `zoom`.
+They do not need an `autoStart` entry.
+
+## Upgrading the legacy file store
+
+Older releases stored transcripts as files under
+`$OPENCLAW_STATE_DIR/transcripts/`. Import them with:
+
+```bash
+openclaw doctor --fix
+```
+
+Doctor moves the old files to a `transcripts.migrated-*` archive. Keep it until you
+have checked the imported sessions.
+
+## Related
+
+- [CLI reference](/cli)
+- [Meeting plugins](/plugins/meeting-plugins) — the plugins that capture these transcripts

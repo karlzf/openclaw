@@ -3,7 +3,7 @@ import { formatErrorMessage } from "../../infra/errors.js";
 import type {
   SessionDiskBudgetSweepResult,
   SessionUnreferencedArtifactSweepResult,
-} from "./disk-budget.js";
+} from "./disk-budget.types.js";
 import { resolveSqliteTargetFromSessionStorePath } from "./session-sqlite-target.js";
 import type { ResolvedSessionMaintenanceConfig } from "./store-maintenance.js";
 import type { SessionStoreTarget } from "./targets.js";
@@ -19,6 +19,7 @@ export type SessionCleanupSummary = {
   dmScopeRetired: number;
   modelRunPruned: number;
   archived?: number;
+  capArchived?: number;
   pruned: number;
   capped: number;
   unreferencedArtifacts: SessionUnreferencedArtifactSweepResult;
@@ -30,6 +31,7 @@ export type SessionCleanupSummary = {
 
 export type SessionsCleanupFailure = {
   target: SessionStoreTarget;
+  summary?: SessionCleanupSummary;
   message: string;
   lifecycleCommitted: boolean;
 };
@@ -56,8 +58,9 @@ export class SessionsCleanupFailureError extends Error {
   }
 }
 
-export type SessionsCleanupPartialErrorDetail = {
+type SessionsCleanupPartialErrorDetail = {
   failingAgentId: string;
+  summary?: SessionCleanupSummary;
   failingStorePath: string;
   message: string;
   lifecycleCommitted: boolean;
@@ -70,7 +73,7 @@ type SessionsCleanupAggregateResult = {
   stores: SessionCleanupSummary[];
 };
 
-export type SessionsCleanupPartialResult = SessionsCleanupAggregateResult & {
+type SessionsCleanupPartialResult = SessionsCleanupAggregateResult & {
   partialError: SessionsCleanupPartialErrorDetail;
 };
 
@@ -79,21 +82,21 @@ export type SessionsCleanupResult =
   | (SessionsCleanupAggregateResult & { partialError?: never })
   | SessionsCleanupPartialResult;
 
+function serializeSummary(summary: SessionCleanupSummary): SessionCleanupSummary {
+  const { path } = resolveSqliteTargetFromSessionStorePath(summary.storePath, {
+    agentId: summary.agentId,
+  });
+  return { ...summary, storePath: path };
+}
+
 export function serializeSessionCleanupResult(params: {
   mode: ResolvedSessionMaintenanceConfig["mode"];
   dryRun: boolean;
   summaries: SessionCleanupSummary[];
   failure?: SessionsCleanupFailure;
 }): SessionsCleanupResult {
-  const summaries = params.summaries.map((summary) => ({
-    ...summary,
-    storePath: resolveSqliteTargetFromSessionStorePath(summary.storePath, {
-      agentId: summary.agentId,
-    }).path,
-  }));
+  const summaries = params.summaries.map(serializeSummary);
   const [summary] = summaries;
-  // A partial failure exists only after another store completed, so it always
-  // uses the aggregate shape and never fabricates a scalar store summary.
   if (summary && summaries.length === 1 && !params.failure) {
     return summary;
   }
@@ -106,6 +109,9 @@ export function serializeSessionCleanupResult(params: {
       ? {
           partialError: {
             failingAgentId: params.failure.target.agentId,
+            ...(params.failure.summary
+              ? { summary: serializeSummary(params.failure.summary) }
+              : {}),
             failingStorePath: resolveSqliteTargetFromSessionStorePath(
               params.failure.target.storePath,
               { agentId: params.failure.target.agentId },
@@ -133,6 +139,7 @@ function isSessionCleanupSummary(value: unknown): value is SessionCleanupSummary
     typeof value.dmScopeRetired === "number" &&
     typeof value.modelRunPruned === "number" &&
     (value.archived === undefined || typeof value.archived === "number") &&
+    (value.capArchived === undefined || typeof value.capArchived === "number") &&
     typeof value.pruned === "number" &&
     typeof value.capped === "number" &&
     typeof value.unreferencedArtifacts.removedFiles === "number" &&
@@ -155,6 +162,8 @@ export function isSessionsCleanupPartialResult(
     typeof value.dryRun === "boolean" &&
     Array.isArray(value.stores) &&
     value.stores.every(isSessionCleanupSummary) &&
+    (value.partialError.summary === undefined ||
+      isSessionCleanupSummary(value.partialError.summary)) &&
     typeof value.partialError.failingAgentId === "string" &&
     typeof value.partialError.failingStorePath === "string" &&
     typeof value.partialError.message === "string" &&

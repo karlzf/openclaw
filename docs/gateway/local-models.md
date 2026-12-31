@@ -1,39 +1,53 @@
 ---
-summary: "Run OpenClaw on local LLMs (LM Studio, vLLM, LiteLLM, custom OpenAI endpoints)"
+summary: "Run OpenClaw with hardware-aware local model setup or an existing model server"
 read_when:
+  - You want OpenClaw to recommend and install a model for your Gateway hardware
   - You want to serve models from your own GPU box
   - You are wiring LM Studio or an OpenAI-compatible proxy
-  - You need the safest local model guidance
+  - A local model fails or loops during agent turns
 title: "Local models"
 ---
 
-Local models work, but they raise the bar on hardware, context size, and prompt-injection defense: small or aggressively quantized models truncate context and skip provider-side safety filters. This page covers higher-end local stacks and custom OpenAI-compatible servers. For the lowest-friction path, start with [LM Studio](/providers/lmstudio) or [Ollama](/providers/ollama) and `openclaw onboard`.
+OpenClaw can install a local model for you or connect to a server you already run.
 
-For local servers that should start only when a selected model needs them, see [Local model services](/gateway/local-model-services).
+For the easiest start, install the [llama.cpp plugin](/plugins/llama-cpp), run `openclaw onboard`, and choose **Managed local server**. Setup recommends a model for your hardware, shows the download size, and tests a tool call before it changes your default model.
+
+<Warning>
+Local models do not have the safety filters of hosted providers. Limit the tools of the agent and review [local-model security](/gateway/security) before you connect it to untrusted messages.
+</Warning>
+
+To start a server only when it is needed, see [Local model services](/gateway/local-model-services).
 
 ## Hardware floor
 
-Aim for **2+ maxed-out Mac Studios or an equivalent GPU rig (~$30k+)** for a comfortable agent loop. A single **24 GB** GPU only handles lighter prompts at higher latency. Always run the **largest / full-size variant you can host** - small or heavily quantized checkpoints raise prompt-injection risk (see [Security](/gateway/security)).
+The smallest recommended model needs 8 GiB of memory. Larger ones need more. See [model recommendations](/plugins/llama-cpp#model-recommendations).
+
+Leave room for the system prompt, tools, history, and reply. A model that answers a short prompt can still fail an agent turn, so test real tasks before you make it your default.
 
 ## Pick a backend
 
-| Backend                                              | Use when                                                                    |
-| ---------------------------------------------------- | --------------------------------------------------------------------------- |
-| [ds4](/providers/ds4)                                | Local DeepSeek V4 Flash on macOS Metal with OpenAI-compatible tool calls    |
-| [LM Studio](/providers/lmstudio)                     | First-time local setup, GUI loader, native Responses API                    |
-| LiteLLM / OAI-proxy / custom OpenAI-compatible proxy | You front another model API and need OpenClaw to treat it as OpenAI         |
-| MLX / vLLM / SGLang                                  | High-throughput self-hosted serving with an OpenAI-compatible HTTP endpoint |
-| [Ollama](/providers/ollama)                          | CLI workflow, model library, hands-off systemd service                      |
+| Backend                                              | Use when                                                                                     |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| [ds4](/providers/ds4)                                | Local DeepSeek V4 Flash on macOS Metal with OpenAI-compatible tool calls                     |
+| LiteLLM / OAI-proxy / custom OpenAI-compatible proxy | You front another model API and need OpenClaw to treat it as OpenAI                          |
+| [Llama](/providers/llama)                            | llama.cpp's desktop app: download models in a GUI and let the app run the server             |
+| [llama.cpp](/plugins/llama-cpp)                      | Hardware-aware model selection, verified downloads, and an OpenClaw-managed server           |
+| [llmman](/providers/llmman)                          | OCI-registry model pulls, upstream llama.cpp/vLLM/MLX engines, hybrid local + hosted routing |
+| [LM Studio](/providers/lmstudio)                     | First-time local setup, GUI loader, native Responses API                                     |
+| MLX / vLLM / SGLang                                  | High-throughput self-hosted serving with an OpenAI-compatible HTTP endpoint                  |
+| [Ollama](/providers/ollama)                          | CLI workflow, model library, hands-off systemd service                                       |
 
-Use `api: "openai-responses"` when the backend supports it (LM Studio does). Otherwise use `api: "openai-completions"`. If `api` is omitted on a custom provider with a `baseUrl`, OpenClaw defaults to `openai-completions`.
+Set `api: "openai-responses"` when the backend supports it, as LM Studio does. Otherwise use `api: "openai-completions"`, which is also the default.
 
 <Warning>
-**WSL2 + Ollama + NVIDIA/CUDA:** the official Ollama Linux installer enables a systemd service with `Restart=always`. On WSL2 GPU setups, autostart can reload the last model during boot and pin host memory, causing repeated VM restarts. See [WSL2 crash loop](/providers/ollama#troubleshooting).
+**WSL2 with Ollama and an NVIDIA GPU:** Ollama can reload the last model at boot and use so much memory that the VM keeps restarting. See [WSL2 crash loop](/providers/ollama#troubleshooting).
 </Warning>
 
 ## LM Studio + large local model (Responses API)
 
-This is the best current local stack. Load a large model in LM Studio (a full-size Qwen, DeepSeek, or Llama build), enable the local server (default `http://127.0.0.1:1234`), and use the Responses API to keep reasoning separate from final text.
+1. Install [LM Studio](https://lmstudio.ai) and download the largest model that fits your hardware. Avoid heavily quantized versions.
+2. Start its server and check that `http://127.0.0.1:1234/v1/models` lists the model.
+3. Add this config. Replace `my-local-model` with the model ID, and set `contextWindow` and `maxTokens` to match your model:
 
 ```json5
 {
@@ -70,15 +84,7 @@ This is the best current local stack. Load a large model in LM Studio (a full-si
 }
 ```
 
-Setup checklist:
-
-- Install LM Studio: [https://lmstudio.ai](https://lmstudio.ai)
-- Download the **largest available model build** (avoid "small"/heavily quantized variants), start the server, confirm `http://127.0.0.1:1234/v1/models` lists it.
-- Replace `my-local-model` with the actual model ID shown in LM Studio.
-- Keep the model loaded; cold-load adds startup latency.
-- Adjust `contextWindow`/`maxTokens` if your LM Studio build differs.
-- For WhatsApp, stick to the Responses API so only final text is sent.
-- Keep `models.mode: "merge"` so hosted models stay available as fallbacks.
+Keep the model loaded to avoid slow first replies. `models.mode: "merge"` keeps your hosted models available. For WhatsApp, use the Responses API so that only the final text is sent.
 
 ### Hybrid config: hosted primary, local fallback
 
@@ -121,15 +127,78 @@ Setup checklist:
 }
 ```
 
-For local-first with a hosted safety net, swap `primary`/`fallbacks` order and keep the same `providers` block and `models.mode: "merge"`.
+To use the local model first, swap the order of `primary` and `fallbacks`.
+
+### Non-interactive hybrid setup
+
+Onboard the hosted provider, then add the local server as a fallback:
+
+```bash
+# 1. Onboard with the hosted provider (example: Hugging Face router)
+openclaw onboard --non-interactive --accept-risk --skip-health \
+  --auth-choice huggingface-api-key \
+  --huggingface-api-key "$HF_TOKEN"
+```
+
+Write the local provider to `./local-provider.patch.json5`:
+
+```json5
+{
+  models: {
+    providers: {
+      local: {
+        baseUrl: "http://<host-lan-or-tailnet-ip>:8080/v1",
+        api: "openai-completions",
+        apiKey: "local",
+        models: [{ id: "my-model", name: "Local model", input: ["text"] }],
+      },
+    },
+  },
+}
+```
+
+```bash
+# 2. Add the local server as a second provider
+openclaw config patch --file ./local-provider.patch.json5
+
+# 3. Wire the fallback
+openclaw models fallbacks add "local/my-model"
+```
+
+If the Gateway runs in a container, start it, then run steps 2 and 3 from the host. Send the file through stdin, because the container cannot see host files:
+
+```bash
+openclaw --container <name> config patch --stdin < ./local-provider.patch.json5
+openclaw --container <name> models fallbacks add "local/my-model"
+```
+
+See [Podman](/install/podman#reaching-model-servers-on-the-host) for the `baseUrl` to use.
+
+A fallback applies when the provider returns an error. To route each request by size instead, see [Hybrid inference](/providers/llmman#hybrid-inference).
 
 ### Regional hosting / data routing
 
-Hosted MiniMax/Kimi/GLM variants also exist on OpenRouter with region-pinned endpoints (for example, US-hosted). Pick the regional variant to keep traffic in your chosen jurisdiction while keeping `models.mode: "merge"` for Anthropic/OpenAI fallbacks. Local-only is still the strongest privacy path; hosted regional routing is the middle ground when you need provider features but want control over data flow.
+OpenRouter offers some hosted models, such as MiniMax, Kimi, and GLM, from servers in one region. Pick a regional version to keep data in that region. Only a local model keeps your data on your own machine.
 
 ## Other OpenAI-compatible local proxies
 
-MLX (`mlx_lm.server`), vLLM, SGLang, LiteLLM, OAI-proxy, or any custom gateway works if it exposes an OpenAI-style `/v1/chat/completions` endpoint. Use `openai-completions` unless the backend explicitly documents `/v1/responses` support.
+Any server with an OpenAI-style `/v1/chat/completions` endpoint works, including MLX, vLLM, SGLang, and LiteLLM.
+
+Run `openclaw onboard`, choose **Custom provider**, and enter the base URL, for example `http://127.0.0.1:8000/v1`. Pick a model from the list or enter its ID.
+
+In a script:
+
+```bash
+openclaw onboard --non-interactive --accept-risk --skip-health \
+  --auth-choice custom-api-key \
+  --custom-base-url "http://127.0.0.1:8000/v1" \
+  --custom-provider-id local \
+  --custom-compatibility openai
+```
+
+This saves every model that the server lists and makes the first one the default. Add `--custom-model-id "my-local-model"` to choose one or if the server does not list its models. Add `--custom-api-key` if it needs a key.
+
+Or write the config yourself:
 
 ```json5
 {
@@ -145,7 +214,7 @@ MLX (`mlx_lm.server`), vLLM, SGLang, LiteLLM, OAI-proxy, or any custom gateway w
         baseUrl: "http://127.0.0.1:8000/v1",
         apiKey: "sk-local",
         api: "openai-completions",
-        timeoutSeconds: 300,
+        timeoutSeconds: 600,
         models: [
           {
             id: "my-local-model",
@@ -163,36 +232,31 @@ MLX (`mlx_lm.server`), vLLM, SGLang, LiteLLM, OAI-proxy, or any custom gateway w
 }
 ```
 
-Custom/local provider entries trust their exact configured `baseUrl` origin for guarded model requests, including loopback, LAN, tailnet, and private DNS hosts. Metadata, link-local, and local-use NAT64 (`64:ff9b:1::/48`) origins remain blocked without explicit opt-in. Requests to other private origins still need `models.providers.<id>.request.allowPrivateNetwork: true`; set the trust flag to `false` to opt out of exact-origin trust.
+**Private addresses.** OpenClaw can reach the address in `baseUrl` even when it is on your private network. Link-local and cloud metadata addresses stay blocked. For those, or for other private addresses, set `models.providers.<id>.request.allowPrivateNetwork: true`. Set it to `false` to block private addresses completely.
 
-`models.providers.<id>.models[].id` is provider-local - do not include the provider prefix. For an MLX server started with `mlx_lm.server --model mlx-community/Qwen3-30B-A3B-6bit`:
+<Note>
+With rootless Podman, `host.docker.internal` and `host.containers.internal` often resolve to `169.254.1.2`, which is blocked. Use the LAN or tailnet IP of the host in `baseUrl`. See [Podman](/install/podman#reaching-model-servers-on-the-host).
+</Note>
+
+**Model IDs.** `models.providers.<id>.models[].id` does not include the provider name. For an MLX server started with `mlx_lm.server --model mlx-community/Qwen3-30B-A3B-6bit`:
 
 - `models.providers.mlx.models[].id: "mlx-community/Qwen3-30B-A3B-6bit"`
 - `agents.defaults.model.primary: "mlx/mlx-community/Qwen3-30B-A3B-6bit"`
 
-Set `input: ["text", "image"]` on local or proxied vision models so image attachments get injected into agent turns. Interactive custom-provider onboarding infers common vision model IDs and only asks about unknown names; non-interactive onboarding uses the same inference, with `--custom-image-input` / `--custom-text-input` to override it.
+**Images.** Set `input: ["text", "image"]` for a vision model. In a script, use `--custom-image-input` or `--custom-text-input`. For a text-only model, set `agents.defaults.imageModel` to a vision model that describes images for it. See [image understanding](/nodes/media-understanding).
 
-Use `models.providers.<id>.timeoutSeconds` for slow local/remote model servers before raising `agents.defaults.timeoutSeconds`. The provider timeout covers connect, headers, body streaming, and the total guarded-fetch abort for model HTTP requests only - if the agent/run timeout is lower, raise that too, since the provider timeout cannot extend the whole run.
+**Timeouts.** For a slow server, raise `models.providers.<id>.timeoutSeconds`. If `agents.defaults.timeoutSeconds` is lower, raise that too.
 
-<Note>
-For custom OpenAI-compatible providers, a non-secret local marker such as `apiKey: "ollama-local"` is accepted when `baseUrl` resolves to loopback, a private LAN, `.local`, or a bare hostname - OpenClaw treats it as a valid local credential instead of reporting a missing key. Use a real value for any provider that accepts a public hostname.
-</Note>
+**API key.** For a server on a private address, OpenClaw accepts any placeholder, such as `apiKey: "ollama-local"`. Use a real key for a public hostname.
 
-Behavior notes for local/proxied `/v1` backends:
+### Settings for strict servers
 
-- OpenClaw treats these as proxy-style OpenAI-compatible routes, not native OpenAI endpoints.
-- Native-OpenAI-only request shaping does not apply: no `service_tier`, no Responses `store`, no OpenAI reasoning-compat payload shaping, no prompt-cache hints.
-- Hidden OpenClaw attribution headers (`originator`, `version`, `User-Agent`) are not injected on custom proxy URLs.
+These settings go in `models.providers.<provider>.models[]`. See the [custom-provider capability guide](/gateway/config-tools#custom-provider-capability-declarations) for more.
 
-Compat declarations are only for the custom endpoint described by this provider row. Catalog-known routes use provider-owned capabilities instead; see the [custom-provider capability guide](/gateway/config-tools#custom-provider-capability-declarations).
-
-Compat overrides for stricter OpenAI-compatible backends:
-
-- **String-only content**: some servers accept only string `messages[].content`, not structured content-part arrays. Set `models.providers.<provider>.models[].compat.requiresStringContent: true`.
-- **Strict message keys**: if the server rejects message entries with more than `role`/`content`, set `compat.strictMessageKeys: true`.
-- **Bracketed tool text**: some local models emit standalone bracketed tool requests as text, like `[tool_name]` followed by JSON and `[END_TOOL_REQUEST]`. OpenClaw promotes those to real tool calls only when the name exactly matches a registered tool for the turn; otherwise it stays as hidden, unsupported text.
-- **Unstructured tool-call-looking text**: if a model emits JSON/XML/ReAct-style text that looks like a tool call but wasn't a structured invocation, OpenClaw leaves it as text and logs a warning with the run id, provider/model, detected pattern, and tool name when available. That is provider/model incompatibility, not a completed tool run.
-- **Forcing tool use**: if tools show up as assistant text (raw JSON/XML/ReAct, or an empty `tool_calls` array), first confirm the server's chat template/parser supports tool calls. If the parser only works when tool use is forced, override the default proxy value of `tool_choice: "auto"` per model:
+- **Text-only `content`**: set `compat.requiresStringContent: true` if the server rejects lists in `messages[].content`.
+- **Only `role` and `content` allowed**: set `compat.strictMessageKeys: true`.
+- **Tool calls written as text**: OpenClaw can run some tool calls that the model writes as text. Your [tool policy and approvals](/tools#configure-access-and-approvals) still apply. A "No tool ran for that call" warning is about that one call only.
+- **Tool calls never run**: first check that the chat template and tool parser of the server support tool calls. If they work only when a tool call is forced, set this for the model. Use it only where every turn should call a tool:
 
   ```json5
   {
@@ -212,13 +276,13 @@ Compat overrides for stricter OpenAI-compatible backends:
   }
   ```
 
-  Use this only where every normal turn should call a tool. Replace `local/my-local-model` with the exact ref from `openclaw models list`, or set it via CLI:
+  Use the exact model name from `openclaw models list`. From the CLI:
 
   ```bash
   openclaw config set agents.defaults.models '{"local/my-local-model":{"params":{"extra_body":{"tool_choice":"required"}}}}' --strict-json --merge
   ```
 
-- **Extra reasoning efforts**: if a custom OpenAI-compatible model accepts OpenAI reasoning efforts beyond the built-in profile, declare them in the model's compat block. Adding `"xhigh"` exposes it for that model ref in `/think xhigh`, session pickers, Gateway validation, and `llm-task` validation:
+- **Extra reasoning efforts**: list the levels that the model accepts. This example adds `xhigh`, so `/think xhigh` works:
 
   ```json5
   {
@@ -226,6 +290,7 @@ Compat overrides for stricter OpenAI-compatible backends:
       providers: {
         local: {
           baseUrl: "http://127.0.0.1:8000/v1",
+          remote: true, // Hosted watchdog timing through this relay.
           apiKey: "sk-local",
           api: "openai-responses",
           models: [
@@ -251,39 +316,161 @@ Compat overrides for stricter OpenAI-compatible backends:
 
 ## Smaller or stricter backends
 
-If the model loads cleanly but full agent turns misbehave, work top-down: confirm transport first, then narrow the surface.
+If the model loads but agent turns fail, work through these steps in order.
 
-1. **Confirm the local model responds** - no tools, no agent context:
+Give the model at least 16,384 tokens of context. Automatic setup skips a model with less, and manual selection warns you which limit to raise.
+
+1. **Test the model without tools or agent context.** Stop the Gateway first, or skip to step 2.
 
    ```bash
    openclaw infer model run --local --model <provider/model> --prompt "Reply with exactly: pong" --json
    ```
 
-2. **Confirm Gateway routing** - sends only the prompt, skipping transcript, AGENTS bootstrap, context-engine assembly, tools, and bundled MCP servers, but still exercises Gateway routing, auth, and provider selection:
+2. **Test the same prompt through the Gateway.**
 
    ```bash
    openclaw infer model run --gateway --model <provider/model> --prompt "Reply with exactly: pong" --json
    ```
 
-3. **Try lean mode** if both probes pass but real agent turns fail with malformed tool calls or oversized prompts: set `agents.defaults.experimental.localModelLean: true`. It drops heavyweight browser, cron, message, media-generation, voice, and PDF tools unless explicitly required, and defaults larger tool catalogs behind structured Tool Search controls while keeping `exec` directly visible. See [Experimental Features -> Local model lean mode](/concepts/experimental-features#local-model-lean-mode) for details and how to confirm it's on.
+3. **Check the context size and Tool Search** if both tests pass but agent turns fail. Make sure that the server allows as much context as your config says. [Tool Search](/tools/tool-search) sends fewer tool definitions to the model and is on by default.
 
-4. **Disable tools entirely as a last resort** by setting `models.providers.<provider>.models[].compat.supportsTools: false` for that model - the agent then runs without tool calls.
+4. **Disable tools entirely as a last resort** with `models.providers.<provider>.models[].compat.supportsTools: false` for that model.
 
-5. **Past that, the bottleneck is upstream.** If the backend still fails only on larger OpenClaw runs after lean mode and `supportsTools: false`, the remaining issue is usually the model or server itself - context window, GPU memory, kv-cache eviction, or a backend bug - not OpenClaw's transport layer.
+5. **Inspect the failing request and server logs.** Look for chat template errors, a full context, or a lack of memory.
+
+When one vLLM server handles chat and background work, see [priority scheduling](/providers/vllm#prioritize-interactive-requests).
+
+### Verify a two-step tool task
+
+Before you make a local model the default, check that it can use the result of one tool call in the next. Put two files in an empty folder:
+
+- `catalog.json`: `{"amber":"rec-41.json"}`
+- `rec-41.json`: `{"value":"VX-5904"}`
+
+Use a test config with your local provider and this tool policy:
+
+```json5
+{
+  tools: { allow: ["read"], deny: ["skills_read"], toolSearch: false },
+}
+```
+
+Run the task with your model:
+
+```bash
+openclaw agent exec --config ./local-test.json --cwd ./fixture \
+  --model "local-provider/local-model" --code-mode direct --json \
+  "Read catalog.json to find amber's record file. Read that file and return only its exact value."
+```
+
+The answer must be `VX-5904`. If the agent stops after the first file, check in the server log that the next request contains the tool result. If it does, check the chat template. See [raw assistant stream logging](/help/debugging#raw-stream-logging) to inspect the reply.
+
+When you compare models or settings, change one thing at a time.
+
+## Output budgets and repetition stops
+
+**Output limit.** Set a realistic `maxTokens` and `contextWindow` for each custom model. Ollama models that OpenClaw finds by itself use up to 16,384 output tokens locally, and 32,768 for cloud models without a documented limit. To remove the limit on Ollama, set `params: { num_predict: -1 }`.
+
+**Repetition.** The built-in agent loop stops a reply that repeats itself or keeps adding blank space. You see a repetition failure, and `[Repetitive output stopped]` replaces the unfinished text in the history. Earlier tool work is kept and is not run again. Rephrase the request and send it again.
+
+If a model still loops, turn on the stricter check for it:
+
+```json5
+{
+  agents: {
+    defaults: {
+      models: {
+        "local/my-local-model": {
+          params: { repetitionGuard: "aggressive" },
+        },
+      },
+    },
+  },
+}
+```
+
+The strict check can also stop output that repeats on purpose, such as CSV data. Set `"standard"` to go back to the default. This applies only to OpenClaw's own agent loop, not to Codex, Claude, or other harnesses.
 
 ## Troubleshooting
 
-- **Gateway can't reach the proxy?** `curl http://127.0.0.1:1234/v1/models`.
-- **LM Studio model unloaded?** Reload; cold start is a common "hanging" cause.
-- **Local server says `terminated`, `ECONNRESET`, or closes the stream mid-turn?** OpenClaw records a low-cardinality `model.call.error.failureKind` plus the OpenClaw process RSS/heap snapshot in diagnostics. For LM Studio/Ollama memory pressure, match that timestamp against the server log or a macOS crash/jetsam log to confirm whether the model server was killed.
-- **Context errors?** OpenClaw derives context-window preflight thresholds from the detected model window or the per-model `models.providers.<provider>.models[].contextTokens` cap, warning below 20% with an **8k** floor and hard-blocking below 10% with a **4k** floor. Lower that model entry's `contextTokens` or raise the server/model context limit.
-- **`messages[].content ... expected a string`?** Add `compat.requiresStringContent: true` on that model entry.
-- **`validation.keys`, or "message entries only allow `role` and `content`"?** Add `compat.strictMessageKeys: true` on that model entry.
-- **Direct `/v1/chat/completions` calls work, but `openclaw infer model run --local` fails on Gemma or another local model?** Check the provider URL, model ref, auth marker, and server logs first - `model run` skips agent tools entirely. If `model run` succeeds but larger agent turns fail, reduce the tool surface with `localModelLean` or `compat.supportsTools: false`.
-- **Tool calls show up as raw JSON/XML/ReAct text, or the provider returns an empty `tool_calls` array?** Do not add a proxy that blindly converts assistant text into tool execution - fix the server's chat template/parser first. If the model only works when tool use is forced, add the `params.extra_body.tool_choice: "required"` override above and use that model entry only for sessions where a tool call is expected every turn.
-- **Safety**: local models skip provider-side filters. Keep agents narrow and compaction on to limit prompt-injection blast radius.
+| Problem                                                                 | Fix                                                                                                                                                              |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The Gateway cannot reach the server                                     | Test it from the Gateway host: `curl http://127.0.0.1:1234/v1/models`.                                                                                           |
+| LM Studio seems to hang                                                 | The model may be unloaded. Load it again.                                                                                                                        |
+| `terminated`, `ECONNRESET`, or a reply that stops midway                | The server may have run out of memory. Check its log, or the macOS crash log, at the same time.                                                                  |
+| Context errors                                                          | OpenClaw warns below 8,000 free tokens and stops below 4,000. Raise `contextWindow` or `contextTokens`, but not above what the server allows.                    |
+| Context overflow although the prompt fits the server                    | OpenClaw estimates high. Shorten the prompt, or set the context limit to what the server allows.                                                                 |
+| `messages[].content ... expected a string`                              | Set `compat.requiresStringContent: true` on the model.                                                                                                           |
+| `validation.keys`, or "message entries only allow `role` and `content`" | Set `compat.strictMessageKeys: true` on the model.                                                                                                               |
+| `openclaw infer model run --local` fails, but direct requests work      | Check the provider URL, the model name, and the API key.                                                                                                         |
+| Tool calls appear as JSON, XML, or text                                 | Fix the chat template and tool parser of the server. See [Settings for strict servers](#settings-for-strict-servers).                                            |
+| Memory flush or compaction times out                                    | Raise [`agents.defaults.compaction.timeoutSeconds`](/gateway/config-agents/heartbeat-compaction-and-streaming#agents-defaults-compaction) (default 180 seconds). |
+
+### Small model profile
+
+`openclaw/small` gives a small model a shorter system prompt and fewer tool definitions. The model can still find and use every tool you allow. OpenClaw can [select it automatically](/gateway/config-agents/models#agents-defaults-modelprofile) for models up to 20 billion parameters.
+
+To set it yourself, use `agents.defaults.modelProfile: "openclaw/small"`, or `"openclaw/base"` for the normal prompt. Send `/context detail` to see which one is in use.
+
+The small profile also shortens workspace files:
+
+| File          | Characters |
+| ------------- | ---------- |
+| `AGENTS.md`   | 7,500      |
+| `SOUL.md`     | 2,000      |
+| `USER.md`     | 2,000      |
+| `IDENTITY.md` | 1,024      |
+| All four      | 11,500     |
+
+Set `bootstrapMaxChars` or `bootstrapTotalMaxChars` to use your own limits instead.
+
+### Local model lean mode
+
+<a id="why-these-tools" />
+<a id="when-to-turn-it-on" />
+<a id="when-to-leave-it-off" />
+
+Lean mode takes optional tools away from the model: `browser`, `automations`, `message`, `image_generate`, `music_generate`, `video_generate`, `tts`, and `pdf`. Tools that you allow in `tools.allow` or `tools.alsoAllow` stay available. The model keeps file, shell, web, memory, and session tools.
+
+Leave it off unless simple prompts work through the Gateway but agent turns fail with broken tool calls or prompts that are too long. To limit one agent permanently, use `tools.profile`, `tools.allow`, or `tools.deny` instead.
+
+#### Enable
+
+Use **Settings → Agent Defaults → Agents** with advanced settings shown, or set it in config:
+
+```json5
+{
+  agents: {
+    defaults: {
+      experimental: {
+        localModelLean: true,
+      },
+    },
+  },
+}
+```
+
+For one agent only:
+
+```json5
+{
+  agents: {
+    entries: {
+      local: {
+        model: "lmstudio/gemma-4-e4b-it",
+        experimental: {
+          localModelLean: true,
+        },
+      },
+    },
+  },
+}
+```
+
+The change applies to new runs. To turn it off, set it to `false`.
 
 ## Related
 
 - [Configuration reference](/gateway/configuration-reference)
 - [Model failover](/concepts/model-failover)
+- [CLI backends](/gateway/cli-backends) — driving a local CLI agent instead of an API model

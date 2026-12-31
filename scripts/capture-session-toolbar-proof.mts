@@ -8,21 +8,11 @@ import {
   resolvePlaywrightChromiumExecutablePath,
   startControlUiE2eServer,
 } from "../ui/src/test-helpers/control-ui-e2e.ts";
-
+import { readControlUiProofOption } from "./lib/control-ui-proof-args.mts";
 type CaptureMode = "after" | "before";
 
-function readOption(name: string): string | undefined {
-  const prefix = `--${name}=`;
-  const inline = process.argv.slice(2).find((arg) => arg.startsWith(prefix));
-  if (inline) {
-    return inline.slice(prefix.length);
-  }
-  const index = process.argv.indexOf(`--${name}`);
-  return index >= 0 ? process.argv[index + 1] : undefined;
-}
-
 function readMode(): CaptureMode {
-  const value = readOption("mode") ?? "after";
+  const value = readControlUiProofOption(process.argv, "mode") ?? "after";
   if (value !== "after" && value !== "before") {
     throw new Error(`Expected --mode after|before, received ${value}`);
   }
@@ -114,7 +104,8 @@ const ungroupedSessions = [
 const mode = readMode();
 const outputDir = createControlUiE2eArtifactDir(
   "session-toolbar-proof",
-  readOption("output-dir") ?? ".artifacts/control-ui-e2e/session-toolbar-proof",
+  readControlUiProofOption(process.argv, "output-dir") ??
+    ".artifacts/control-ui-e2e/session-toolbar-proof",
 );
 const executablePath = resolvePlaywrightChromiumExecutablePath(chromium.executablePath());
 if (!canRunPlaywrightChromium(executablePath)) {
@@ -199,14 +190,13 @@ try {
       await grouped.page.waitForFunction(
         () =>
           document.querySelectorAll('[data-session-section="ungrouped"] .sidebar-recent-session')
-            .length === 3,
+            .length === 5,
       );
-      await expandCoding(grouped.page);
 
       const toolbar = grouped.page.locator(".sidebar-session-toolbar");
       await toolbar.getByText("Sessions", { exact: true }).waitFor();
       const filter = toolbar.getByRole("button", { name: "Filter & sort" });
-      const add = toolbar.getByRole("button", { name: "New session" });
+      const add = toolbar.getByRole("link", { name: "New session" });
       await grouped.page.mouse.move(1_000, 850);
       const toolbarOpacity = await Promise.all([
         filter.evaluate((element) => Number.parseFloat(getComputedStyle(element).opacity)),
@@ -224,7 +214,10 @@ try {
       await grouped.page.locator(".sidebar-session-sort-menu").waitFor({ state: "visible" });
       await capture(grouped.page, "after-toolbar-menu.png");
 
-      await grouped.page.getByRole("menuitemradio", { name: "All", exact: true }).click();
+      await grouped.page
+        .locator(".sidebar-session-sort-menu")
+        .getByText("All", { exact: true })
+        .click();
       await grouped.page.waitForFunction(
         () =>
           document
@@ -251,7 +244,10 @@ try {
       ) {
         throw new Error("Ungrouped-only state unexpectedly rendered a section header");
       }
-      await ungrouped.page.getByText("Sessions", { exact: true }).waitFor();
+      await ungrouped.page
+        .locator(".sidebar-session-toolbar")
+        .getByText("Sessions", { exact: true })
+        .waitFor();
       await capture(ungrouped.page, "after-ungrouped-only.png");
     } finally {
       await ungrouped.context.close();

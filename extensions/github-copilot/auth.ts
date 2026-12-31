@@ -1,10 +1,8 @@
-// Github Copilot plugin module implements auth behavior.
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import type { ProviderPrepareDynamicModelContext } from "openclaw/plugin-sdk/plugin-entry";
 import {
   coerceSecretRef,
-  ensureAuthProfileStore,
-  findNormalizedProviderValue,
+  ensureAuthProfileStoreAsync,
   listProfilesForProvider,
   normalizeOptionalSecretInput,
   resolveAuthProfileOrder,
@@ -26,18 +24,15 @@ export async function resolveFirstGithubToken(params: {
 }): Promise<{
   githubToken: string;
   githubDomain?: string;
-  hasProfile: boolean;
+  profileId?: string;
 }> {
-  const authStore = ensureAuthProfileStore(params.agentDir, {
+  const authStore = await ensureAuthProfileStoreAsync(params.agentDir, {
     allowKeychainPrompt: false,
   });
   const profileIds = listProfilesForProvider(authStore, PROVIDER_ID);
   const hasProfile = profileIds.length > 0;
   const requestedProfileId = params.profileId?.trim();
-  const githubToken =
-    [params.env.COPILOT_GITHUB_TOKEN, params.env.GH_TOKEN, params.env.GITHUB_TOKEN]
-      .map((value) => normalizeOptionalSecretInput(value))
-      .find((value) => value !== undefined) ?? "";
+  const githubToken = normalizeOptionalSecretInput(params.env.COPILOT_GITHUB_TOKEN) ?? "";
   const providerConfig = params.config?.models?.providers?.[PROVIDER_ID];
   const configuredRefCanOwnAuth =
     providerConfig?.auth === undefined ||
@@ -52,13 +47,11 @@ export async function resolveFirstGithubToken(params: {
     !requestedProfileId &&
     (params.authProfileMode || preferConfiguredToken || githubToken || !hasProfile)
   ) {
-    // Prepared direct-auth attempts must not borrow a stored profile: model
-    // limits and the later runtime exchange must use the same source token.
     if (githubToken && !preferConfiguredToken) {
-      return { githubToken, hasProfile: false };
+      return { githubToken };
     }
     if (!params.config) {
-      return { githubToken: "", hasProfile: false };
+      return { githubToken: "" };
     }
     const resolved = await resolveConfiguredSecretInputWithFallback({
       config: params.config,
@@ -75,38 +68,31 @@ export async function resolveFirstGithubToken(params: {
           `models.providers.${PROVIDER_ID}.apiKey SecretRef is unresolved.`,
       );
     }
-    return { githubToken: resolved.value?.trim() || githubToken, hasProfile: false };
+    return { githubToken: resolved.value?.trim() || githubToken };
   }
 
-  const explicitProfileOrder =
-    findNormalizedProviderValue(authStore.order, PROVIDER_ID) ??
-    findNormalizedProviderValue(params.config?.auth?.order, PROVIDER_ID);
-  // Preserve discovery's existing first-profile default; authored order alone
-  // delegates eligibility and cooldown handling to the canonical auth owner.
   const profileId = requestedProfileId
     ? profileIds.find((candidate) => candidate === requestedProfileId)
-    : explicitProfileOrder === undefined
-      ? profileIds[0]
-      : resolveAuthProfileOrder({
-          cfg: params.config,
-          store: authStore,
-          provider: PROVIDER_ID,
-        })[0];
+    : resolveAuthProfileOrder({
+        cfg: params.config,
+        store: authStore,
+        provider: PROVIDER_ID,
+      })[0];
   const profile = profileId ? authStore.profiles[profileId] : undefined;
   if (profile?.type === "oauth") {
     const formatted = formatGithubCopilotApiKey(profile);
     if (!normalizeOptionalSecretInput(profile.refresh)) {
-      return { githubToken: "", hasProfile };
+      return { githubToken: "" };
     }
     const parsed = parseGithubCopilotApiKey(formatted);
     return {
       ...parsed,
       githubDomain: parsed.githubDomain ?? PUBLIC_GITHUB_COPILOT_DOMAIN,
-      hasProfile,
+      profileId,
     };
   }
   if (profile?.type !== "token") {
-    return { githubToken: "", hasProfile };
+    return { githubToken: "" };
   }
   const resolved = await resolveRequiredConfiguredSecretRefInputString({
     config: params.config ?? {},
@@ -114,5 +100,5 @@ export async function resolveFirstGithubToken(params: {
     value: profile.tokenRef,
     path: `providers.github-copilot.authProfiles.${profileId ?? "default"}.tokenRef`,
   });
-  return { githubToken: (resolved ?? profile.token ?? "").trim(), hasProfile };
+  return { githubToken: (resolved ?? profile.token ?? "").trim(), profileId };
 }

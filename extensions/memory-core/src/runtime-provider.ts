@@ -1,48 +1,39 @@
-// Memory Core provider module implements model/runtime integration.
 import type { MemoryPluginRuntime } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
 import { resolveMemoryBackendConfig } from "openclaw/plugin-sdk/memory-core-host-runtime-files";
-import { configureMemoryCoreDreamingState } from "./dreaming-state.js";
+import { configureMemoryCoreState } from "./memory-core-state.js";
 import {
   closeAllMemorySearchManagers,
   closeMemorySearchManager,
   getMemorySearchManager,
 } from "./memory/index.js";
+import { prepareMemoryManagerReload } from "./memory/lifecycle.js";
 import type { MemoryCoreRuntimeHost } from "./memory/runtime-host.js";
-import { classifyWorkspaceMemoryPaths } from "./workspace-path-classifier.js";
 
-export function createMemoryRuntime(host: MemoryCoreRuntimeHost = {}): MemoryPluginRuntime {
+export function createMemoryRuntime(host: MemoryCoreRuntimeHost) {
   if (host.openKeyedStore) {
-    configureMemoryCoreDreamingState(host.openKeyedStore);
+    configureMemoryCoreState(host.openKeyedStore);
   }
 
   return {
+    async searchForCli(params) {
+      const { searchMemoryForCli } = await import("./memory-search-operation.js");
+      return searchMemoryForCli(params);
+    },
+    prepareReload: prepareMemoryManagerReload,
     async getMemorySearchManager(params) {
-      const { manager, debug, error } = await getMemorySearchManager({
+      return await getMemorySearchManager({
         ...params,
         ...(host.acquireLocalService ? { acquireLocalService: host.acquireLocalService } : {}),
+        runInBackgroundContext: host.runInBackgroundContext,
       });
-      return {
-        manager,
-        debug,
-        error,
-      };
     },
-    resolveMemoryBackendConfig(params) {
-      return resolveMemoryBackendConfig(params);
-    },
+    resolveMemoryBackendConfig,
     async authorizeSearchHits(params) {
       const { filterMemorySearchHitsBySessionVisibility } =
         await import("./session-search-visibility.js");
       return await filterMemorySearchHitsBySessionVisibility(params);
     },
-    classifyWorkspaceMemoryPaths,
-    async closeAllMemorySearchManagers() {
-      await closeAllMemorySearchManagers();
-    },
-    async closeMemorySearchManager(params) {
-      await closeMemorySearchManager(params);
-    },
-  };
+    closeAllMemorySearchManagers,
+    closeMemorySearchManager,
+  } satisfies MemoryPluginRuntime;
 }
-
-export const memoryRuntime = createMemoryRuntime();

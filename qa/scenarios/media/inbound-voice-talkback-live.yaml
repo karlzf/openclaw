@@ -24,7 +24,7 @@ scenario:
     - OpenAI transcription supplies the spoken instruction to the live model.
     - The live model produces exactly one visible reply containing only the requested marker.
   docsRefs:
-    - docs/channels/qa-channel.md
+    - contributing/channels/qa-channel.md
     - docs/concepts/qa-e2e-automation.md
     - docs/providers/openai.md
   codeRefs:
@@ -123,7 +123,7 @@ flow:
             expr: "visibleConversationOutbound.filter((message) => String(message.text ?? '').toUpperCase().replace(/[^A-Z0-9]+/g, '') === config.expectedMarkerNormalized)"
         - set: gatewayLog
           value:
-            expr: "String(readGatewayLogs() ?? '').slice(logCursor)"
+            expr: "String(readGatewayLogs(logCursor) ?? '')"
         - assert:
             expr: visibleConversationOutbound.length === 1 && matchingOutbound.length === 1
             message:

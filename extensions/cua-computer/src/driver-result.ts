@@ -4,11 +4,11 @@ import {
   type ComputerUseV2ActionName,
 } from "openclaw/plugin-sdk/computer-use";
 import { canonicalizeBase64 } from "openclaw/plugin-sdk/media-runtime";
+import { asOptionalRecord, isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { z } from "zod";
 import type { CuaDriverSession, CuaToolResult } from "./driver-client.js";
 import {
   adoptGeneration,
-  clearDialogRef,
   invalidateBrowserReferences,
   issueBrowserElementRef,
   issueBrowserObservation,
@@ -22,36 +22,7 @@ import {
   type CuaFrameState,
 } from "./frame.js";
 
-const CUA_WIRE_ACTION_NAMES = COMPUTER_USE_V2_ACTION_NAMES.slice(1, 14);
-const CUA_COMMON_ACTION_NAMES = [
-  "screenshot",
-  ...CUA_WIRE_ACTION_NAMES.filter((action) => action !== "hold_key"),
-  "list_apps",
-  "list_windows",
-  "get_accessibility_tree",
-  "get_cursor_position",
-  "get_window_state",
-  "launch_app",
-  "kill_app",
-  "bring_to_front",
-  "set_value",
-  "zoom",
-  "get_browser_state",
-  "browser_prepare",
-  "browser_navigate",
-  "browser_click",
-  "browser_type",
-  "browser_dialog",
-  "browser_set_input_files",
-  "browser_download",
-  "browser_pointer",
-  "escalate_scope",
-  "get_recording_state",
-  "start_recording",
-  "stop_recording",
-  "replay_trajectory",
-  "invoke_menu",
-] as const;
+export const CUA_WIRE_ACTION_NAMES = COMPUTER_USE_V2_ACTION_NAMES.slice(1, 14);
 
 const NativeAppSchema = z.object({
   pid: z.number().int().nonnegative().nullable().optional(),
@@ -118,10 +89,14 @@ const PARTIAL_EFFECT = 1 as import("@trycua/cua-driver").ActionEffect;
 const VALUE_READBACK_EVIDENCE = 0 as import("@trycua/cua-driver").ActionEvidenceKind;
 
 export function platformActions(platform: NodeJS.Platform): ComputerUseV2ActionName[] {
-  return CUA_COMMON_ACTION_NAMES.filter(
+  const actions: ComputerUseV2ActionName[] = COMPUTER_USE_V2_ACTION_NAMES.filter(
     (action) =>
-      platform === "linux" || (action !== "left_mouse_down" && action !== "left_mouse_up"),
-  ) as ComputerUseV2ActionName[];
+      action !== "hold_key" &&
+      action !== "wait" &&
+      (platform === "linux" || (action !== "left_mouse_down" && action !== "left_mouse_up")),
+  );
+  actions.push("run_steps");
+  return actions;
 }
 
 function boundedItems<T>(items: T[]): { items: T[]; truncated: number } {
@@ -229,14 +204,27 @@ export async function callWindowTool(
 ): Promise<CuaToolResult> {
   const callGeneration = driver.generation;
   const stateWasCurrent = state.generation === callGeneration;
-  const result = await driver.callTool(name, args, signal);
+  const result: CuaToolResult = await driver.callTool(name, args, signal);
   if (stateWasCurrent && driver.generation !== callGeneration) {
     adoptGeneration(state, driver.generation);
     throw new Error("COMPUTER_STALE_OBSERVATION: computer driver generation changed during action");
   }
   adoptGeneration(state, driver.generation);
-  const refusalCode = result.errorCode ?? structuredRefusalCode(result);
+  if (
+    name === "run_steps" &&
+    result.isError &&
+    (result.structuredContent || result.structuredJson) &&
+    typeof projectedToolDetails(result, name).failed_step === "number"
+  ) {
+    return result;
+  }
+  const refusalCode =
+    (result.isError ? result.errorCode : undefined) ?? structuredRefusalCode(result);
   if (result.isError || refusalCode) {
+    if (name === "run_steps") {
+      const { code, recovery } = stepFailure(refusalCode);
+      throw new Error(`COMPUTER_REFUSED_${code}: ${recovery}`);
+    }
     if (
       refusalCode &&
       [
@@ -256,16 +244,16 @@ export async function callWindowTool(
 }
 
 function structuredRefusalCode(result: CuaToolResult): string | undefined {
-  if (!result.structuredJson) {
+  if (!result.structuredContent && !result.structuredJson) {
     return undefined;
   }
   try {
-    const value = JSON.parse(result.structuredJson) as {
-      status?: unknown;
-      refusal?: { code?: unknown };
-    };
-    return value.status === "refused" && typeof value.refusal?.code === "string"
-      ? value.refusal.code
+    const value: unknown =
+      result.structuredContent ??
+      (result.structuredJson ? JSON.parse(result.structuredJson) : undefined);
+    const refusal = isRecord(value) ? asOptionalRecord(value.refusal) : undefined;
+    return isRecord(value) && value.status === "refused" && typeof refusal?.code === "string"
+      ? refusal.code
       : undefined;
   } catch {
     return undefined;
@@ -273,13 +261,16 @@ function structuredRefusalCode(result: CuaToolResult): string | undefined {
 }
 
 export function projectedToolDetails(result: CuaToolResult, tool: string): Record<string, unknown> {
+  if (result.structuredContent) {
+    return result.structuredContent;
+  }
   if (!result.structuredJson) {
     throw new Error(`COMPUTER_DRIVER_ERROR: ${tool} returned no structuredContent`);
   }
   try {
     const value: unknown = JSON.parse(result.structuredJson);
-    if (value && typeof value === "object" && !Array.isArray(value)) {
-      return value as Record<string, unknown>;
+    if (isRecord(value)) {
+      return value;
     }
   } catch {}
   throw new Error(`COMPUTER_DRIVER_ERROR: ${tool} returned invalid structuredContent`);
@@ -414,6 +405,16 @@ export function windowObservation(
     ];
   });
   const details: Record<string, unknown> = {
+    coordinateSpace: "image-pixels",
+    ...(typeof structured.tree_markdown === "string"
+      ? {
+          displayText: structured.tree_markdown
+            .split("\n")
+            .filter((row) => /^\s*- (?!\[)/.test(row))
+            .join("\n")
+            .slice(0, 8192),
+        }
+      : {}),
     ...(typeof structured.total_element_count === "number"
       ? { totalElementCount: structured.total_element_count }
       : {}),
@@ -432,7 +433,6 @@ export function windowObservation(
     ...action,
     observation: {
       kind: "window",
-      // CUA zoom returns JPEG with width/height; window snapshots use screenshot_* fields.
       ...observationImage(
         result,
         structured[options.fromZoom ? "width" : "screenshot_width"],
@@ -444,6 +444,69 @@ export function windowObservation(
     ...(!action.escalation && structured.escalation && typeof structured.escalation === "object"
       ? { escalation: { recommended: "window-pixel", reasonCode: "ax_tree_unavailable" } }
       : {}),
+  };
+}
+
+function stepFailure(code: unknown) {
+  switch (code) {
+    case "unverified_focus":
+      return {
+        code,
+        recovery: "Typing stopped after a click. Check the new view and target the intended field.",
+      };
+    case "background_unavailable":
+    case "background_occluded":
+    case "off_space_or_ax_unresolved":
+      return { code, recovery: "Check the window, then use a single foreground action if needed." };
+    case "no_focused_text_input":
+      return { code, recovery: "Focus a text field before typing." };
+    case "type_text_incomplete":
+      return { code, recovery: "Read the text field and enter only the missing text." };
+    case "desktop_locked":
+      return { code, recovery: "Ask the user to unlock the desktop before continuing." };
+    case "not_found":
+    case "ambiguous":
+    case "not_addressable":
+    case "stale_element_token":
+    case "element_outside_target_window":
+      return {
+        code,
+        recovery: "Read the window again and choose a current element or pixel target.",
+      };
+    default:
+      return { code: "step_failed", recovery: "Check the window before continuing." };
+  }
+}
+
+export function windowStepsResult(
+  result: CuaToolResult,
+  state: CuaFrameState,
+  windowRef: string,
+  window: { pid: number; windowId: number },
+  stoppedAt: number,
+): ComputerActResult {
+  const batch = projectedToolDetails(result, "run_steps");
+  const ran = !result.isError && batch.ok === true;
+  const failed = ran ? stoppedAt : batch.failed_step;
+  const code = ran
+    ? "unverified_focus"
+    : Array.isArray(batch.steps) && typeof failed === "number"
+      ? asOptionalRecord(batch.steps[failed])?.code
+      : batch.code;
+  const receipt =
+    typeof failed === "number" && failed >= 0
+      ? { failedStep: failed + 1, ...stepFailure(code) }
+      : {};
+  const observed = asOptionalRecord(asOptionalRecord(batch.observation)?.state);
+  const view =
+    observed?.pid === window.pid && observed.window_id === window.windowId
+      ? windowObservation({ ...result, structuredContent: observed, images: [] }, state, windowRef)
+      : undefined;
+  return {
+    ...view,
+    ok: ran && stoppedAt < 0,
+    effect: "unverifiable",
+    details: { ...view?.details, executed: batch.executed, ...receipt },
   };
 }
 
@@ -467,14 +530,8 @@ export function browserBinding(
     if (!parsed.success) {
       return [];
     }
-    return [
-      {
-        pageRef: issuePageRef(state, browserRef, parsed.data.tab_id),
-        ...(parsed.data.title !== undefined ? { title: parsed.data.title } : {}),
-        ...(parsed.data.url !== undefined ? { url: parsed.data.url } : {}),
-        ...(parsed.data.active !== undefined ? { active: parsed.data.active } : {}),
-      },
-    ];
+    const { tab_id: tabId, ...details } = parsed.data;
+    return [{ pageRef: issuePageRef(state, browserRef, tabId), ...details }];
   });
   const bounded = boundedItems(pages);
   return {
@@ -518,42 +575,27 @@ export function browserObservation(
     throw new Error("COMPUTER_DRIVER_ERROR: invalid browser snapshot result");
   }
   const observation = issueBrowserObservation(state, target.browserRef, target.pageRef);
-  const rawRefs = [
-    ...(Array.isArray(structured.refs)
-      ? structured.refs.map((value) => ({ value, kind: "action" }))
-      : []),
-    ...(Array.isArray(structured.content_refs)
-      ? structured.content_refs.map((value) => ({ value, kind: "content" }))
-      : []),
-  ];
+  const elements = [];
   const seen = new Set<string>();
-  const elements = rawRefs.flatMap(({ value, kind }) => {
-    const parsed = NativeBrowserRefSchema.safeParse(value);
-    if (!parsed.success || seen.has(parsed.data.ref)) {
-      return [];
+  for (const [kind, values] of [
+    ["action", structured.refs],
+    ["content", structured.content_refs],
+  ] as const) {
+    if (!Array.isArray(values)) {
+      continue;
     }
-    seen.add(parsed.data.ref);
-    return [
-      {
-        elementRef: issueBrowserElementRef(observation, parsed.data.ref),
-        kind,
-        ...(parsed.data.node !== undefined ? { node: parsed.data.node } : {}),
-        ...(parsed.data.role !== undefined ? { role: parsed.data.role } : {}),
-        ...(parsed.data.label !== undefined ? { label: parsed.data.label } : {}),
-        ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
-        ...(parsed.data.value !== undefined ? { value: parsed.data.value } : {}),
-        ...(parsed.data.states !== undefined ? { states: parsed.data.states } : {}),
-        ...(parsed.data.actions !== undefined ? { actions: parsed.data.actions } : {}),
-        ...(parsed.data.frame !== undefined ? { frame: parsed.data.frame } : {}),
-        ...(parsed.data.visibility !== undefined ? { visibility: parsed.data.visibility } : {}),
-      },
-    ];
-  });
+    for (const value of values) {
+      const parsed = NativeBrowserRefSchema.safeParse(value);
+      if (!parsed.success || seen.has(parsed.data.ref)) {
+        continue;
+      }
+      const { ref, ...details } = parsed.data;
+      seen.add(ref);
+      elements.push({ elementRef: issueBrowserElementRef(observation, ref), kind, ...details });
+    }
+  }
   const boundedElements = elements.slice(0, MAX_BROWSER_ELEMENTS);
-  const page =
-    structured.page && typeof structured.page === "object" && !Array.isArray(structured.page)
-      ? (structured.page as Record<string, unknown>)
-      : undefined;
+  const page = asOptionalRecord(structured.page);
   return {
     ok: true,
     observation: {
@@ -570,13 +612,9 @@ export function browserObservation(
         : {}),
       ...(typeof structured.snapshot_id === "string"
         ? { snapshot: { format: "dom_refs_v1" } }
-        : structured.snapshot &&
-            typeof structured.snapshot === "object" &&
-            !Array.isArray(structured.snapshot)
+        : isRecord(structured.snapshot)
           ? {
-              snapshot: projectSemanticBrowserSnapshot(
-                structured.snapshot as Record<string, unknown>,
-              ),
+              snapshot: projectSemanticBrowserSnapshot(structured.snapshot),
             }
           : {}),
       ...(typeof structured.url === "string" ? { url: structured.url } : {}),
@@ -621,15 +659,8 @@ export function browserToolEnvelope(
       }
     }
     const endpointOwnership = structured.endpoint_ownership;
-    if (
-      endpointOwnership &&
-      typeof endpointOwnership === "object" &&
-      !Array.isArray(endpointOwnership) &&
-      typeof (endpointOwnership as Record<string, unknown>).method === "string"
-    ) {
-      details.endpointOwnership = {
-        method: (endpointOwnership as Record<string, unknown>).method,
-      };
+    if (isRecord(endpointOwnership) && typeof endpointOwnership.method === "string") {
+      details.endpointOwnership = { method: endpointOwnership.method };
     }
   } else if (tool === "browser_navigate") {
     if (typeof structured.url === "string") {
@@ -664,9 +695,7 @@ function projectSemanticBrowserSnapshot(snapshot: Record<string, unknown>) {
       ? { selectedNodes: snapshot.selected_nodes }
       : {}),
     ...(typeof snapshot.total_nodes === "number" ? { totalNodes: snapshot.total_nodes } : {}),
-    ...(snapshot.omitted && typeof snapshot.omitted === "object" && !Array.isArray(snapshot.omitted)
-      ? { omitted: snapshot.omitted }
-      : {}),
+    ...(isRecord(snapshot.omitted) ? { omitted: snapshot.omitted } : {}),
     ...(typeof snapshot.continuation === "string" ? { continuation: snapshot.continuation } : {}),
   };
 }
@@ -679,7 +708,7 @@ export function browserDialogEnvelope(
   const structured = projectedToolDetails(result, "browser_dialog");
   const present = structured.present === true;
   if (!present) {
-    clearDialogRef(state);
+    state.dialog = undefined;
   }
   const details: Record<string, unknown> = { present };
   if (typeof structured.kind === "string") {

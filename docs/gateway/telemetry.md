@@ -1,90 +1,87 @@
 ---
-summary: "What OpenClaw sends: a daily update check by default, optional anonymous feature statistics, and every privacy control"
+summary: "What OpenClaw sends about your installation, how to see it, and how to turn it off"
 title: "Usage telemetry and update checks"
 read_when:
-  - Checking what information OpenClaw sends and what it never collects
+  - Checking what OpenClaw sends and what the receiver stores
   - Deciding whether to share anonymous feature statistics
   - Enabling or disabling anonymous feature statistics
   - Disabling all automatic update-check requests
 ---
 
-**The only thing OpenClaw sends on its own is a daily update check.** It asks
-whether a newer version exists, and the request carries nothing but the version,
-operating system, and CPU architecture already visible to any package registry.
-Everything else on this page is opt-in.
+OpenClaw can send four kinds of data about your installation:
 
-Anonymous feature statistics — which channels and providers you have configured
-— are **off by default** and never turn themselves on. When you do enable them,
-they ride along with that same daily update check instead of adding a second
-request.
+| Data                                                         | Default | Contents                                                                                                     |
+| ------------------------------------------------------------ | ------- | ------------------------------------------------------------------------------------------------------------ |
+| [Daily update check](#daily-update-check)                    | On      | OpenClaw version, operating system, Node.js version, CPU architecture, and whether the Gateway or CLI asked. |
+| [Installation count](#identifier-free-installation-counting) | On      | A count with no identifier or version.                                                                       |
+| [Update outcome](#update-outcomes)                           | On      | Whether an update worked, with versions and an error category.                                               |
+| [Feature statistics](#optional-feature-statistics)           | **Off** | Configured channels, providers, and public plugins, and a session count.                                     |
 
-If you turn them on: thank you. Feature statistics are the only way we learn
-which channels, providers, and plugins people actually use, and they decide what
-gets improved, what gets fixed first, and what can safely be retired. A handful
-of Discord anecdotes is otherwise the entire evidence base. We publish what we
-learn back to everyone at
-[telemetry.openclaw.ai](https://telemetry.openclaw.ai), so the data you
-contribute stays visible to you.
+None of them contain messages, prompts, model names, credentials, file paths, or an identifier for you or your machine. Turning off feature statistics does not disable any OpenClaw features. Turning off the daily update check also stops automatic updates. This page does not cover requests to your model providers and channels.
 
-Declining is a completely normal choice and changes nothing about how OpenClaw
-works for you.
+The hosted service publishes a [collection disclosure](https://telemetry.openclaw.ai/).
+
+## Telemetry controls
+
+| To stop                                                                        | Use                                                                                                            | What stays on                                                                                     |
+| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| All four kinds of data above                                                   | `update.checkOnStart: false`, `OPENCLAW_NO_AUTO_UPDATE=1`, or [Nix mode](/install/nix#telemetry)               | Manual updates and hosted model catalog downloads. Automatic update checks and installs stop too. |
+| Feature statistics and installation counts                                     | `openclaw telemetry off`, `telemetry.enabled: false`, or `DO_NOT_TRACK=1`                                      | The daily update check, its approximate location, and update outcomes.                            |
+| ClawHub install reporting, download source labels, and plugin search analytics | `CLAWHUB_DISABLE_TELEMETRY=1` in each process that uses ClawHub. See [ClawHub telemetry](/clawhub/telemetry).  | Searches and downloads still contact ClawHub.                                                     |
+| Hosted model catalog downloads                                                 | `models.catalogRefresh.enabled: false`. See [Hosted catalog updates](/concepts/models#hosted-catalog-updates). | Everything above.                                                                                 |
+| OpenTelemetry exports that you set up                                          | See [Disable OpenTelemetry export](/gateway/opentelemetry/setup#disable)                                       | Everything above.                                                                                 |
+| OpenClaw website analytics                                                     | See the [website privacy policy](https://openclaw.ai/privacy)                                                  | Everything above.                                                                                 |
+
+You cannot keep the hosted update check and turn off only its analytics record. Opting out does not delete past records. To set these controls in a container or in Nix, see [Docker Compose](/install/docker/environment-variables#telemetry) and [Nix](/install/nix#telemetry).
 
 ## Inspect what is sent
-
-Run this command before or after changing your preference:
 
 ```bash
 openclaw telemetry show
 ```
 
-Add `--json` to get the same state and payload as one machine-readable
-document.
+It shows whether feature statistics are on and why, the endpoint, the last successful check, and a preview of the request. It sends nothing. Add `--json` for machine-readable output.
 
-The output shows whether feature statistics are enabled, why they are enabled
-or disabled, the request endpoint, and the last successful check. When feature
-statistics are enabled, it prints the exact JSON payload the next request would
-send. When only feature statistics are disabled, it shows the update-only request
-and its `User-Agent` header instead. When automation or update-check policy
-disables all requests, it shows `Request: none` with the reason (`request: null`
-in JSON).
+The preview does not include update outcomes or the location that the service adds.
 
 ## Daily update check
 
-The default request is:
+Once a day, OpenClaw asks whether a newer version exists:
 
 ```http
 GET https://telemetry.openclaw.ai/api/latest-version
 User-Agent: openclaw/2026.8.2 (darwin; node/26.0.1; arm64; gateway)
 ```
 
-The `User-Agent` contains the OpenClaw version, operating system, Node.js
-version, CPU architecture, and whether the request came from the Gateway or
-CLI. It has no request body, install identifier, machine identifier, or random
-tracking identifier.
+The request has no body and no identifier. The service replies with the latest version and sometimes a short note, which OpenClaw shows in its update notice. If the check fails, OpenClaw keeps working.
 
-The service responds with the latest version and, optionally, a short
-operator-facing note. OpenClaw displays an available update and its note through
-the existing update notice. Unreachable services, timeouts, oversized or invalid responses,
-and other failed checks do not interrupt startup or normal operation.
+To use your own server, set `OPENCLAW_TELEMETRY_ENDPOINT` to its full URL. The server source is at [openclaw/telemetry](https://github.com/openclaw/telemetry). Your server's own storage rules then apply.
 
-A successful response and its timestamp are cached in the existing shared state
-database. Startup reuses the cached result for the next 24 hours, and a running
-Gateway checks again during normal maintenance with a small random delay. Failed
-checks do not count as successful daily checks.
+## Identifier-free installation counting
 
-For testing or self-hosting, set `OPENCLAW_TELEMETRY_ENDPOINT` to your complete
-replacement endpoint URL. The public server source is available at
-[openclaw/telemetry](https://github.com/openclaw/telemetry).
+If the server supports it, OpenClaw sends at most one extra request per day so that installations can be counted:
+
+```http
+POST https://telemetry.openclaw.ai/api/latest-version
+User-Agent: openclaw-installation-count/1
+OpenClaw-Installation-Count: 1;20688;31
+```
+
+The numbers are the protocol version, the server's day number, and the days since this installation was last counted, up to 31. The request has no body, version, platform, or identifier.
+
+The service keeps daily totals only, not a history for each installation. The totals are an estimate of installations, not of people or active use.
+
+<a id="cloudflare-derived-request-geography" />
+
+## Approximate location
+
+Cloudflare adds an approximate location to each recorded update check: country, region code, city, and time zone. This happens even with `DO_NOT_TRACK` set. The service does not store IP addresses or precise coordinates in analytics. Records are kept for **three months**.
+
+<a id="optional-feature-statistics" />
 
 ## Optional anonymous feature statistics
 
-Feature statistics are **off by default**. Interactive setup offers a one-time
-opt-in with **No thanks** selected by default. Non-interactive and scripted
-installations never opt in automatically. OpenClaw records when you accepted or
-declined so it does not ask again.
-
-When you explicitly enable feature statistics, the same daily request becomes a
-`POST` with this complete JSON payload:
+Feature statistics are **off by default**. Interactive setup may ask once, with **No thanks** selected. When they are on, the daily request becomes a `POST` like this one:
 
 ```json
 {
@@ -103,56 +100,39 @@ When you explicitly enable feature statistics, the same daily request becomes a
 }
 ```
 
-| Field                       | Meaning                                                                   |
-| --------------------------- | ------------------------------------------------------------------------- |
-| `schema`                    | Payload format version, currently `1`.                                    |
-| `version`                   | Installed OpenClaw version.                                               |
-| `platform`                  | Operating system and CPU architecture.                                    |
-| `node`                      | Running Node.js version.                                                  |
-| `surface`                   | Request origin: `gateway` or `cli`.                                       |
-| `features.channels`         | Publicly known enabled channel plugin names, sorted alphabetically.       |
-| `features.providerFamilies` | Publicly known configured provider names; never model names.              |
-| `features.plugins`          | Publicly known enabled plugin names, sorted alphabetically.               |
-| `features.pluginsEnabled`   | Total enabled plugins, including privately developed plugins never named. |
-| `features.sessionsLast24h`  | Number of sessions observed during the preceding 24 hours.                |
+| Field                       | Meaning                                                                                           |
+| --------------------------- | ------------------------------------------------------------------------------------------------- |
+| `schema`                    | Payload format version, currently `1`.                                                            |
+| `version`                   | Installed OpenClaw version.                                                                       |
+| `platform`                  | Operating system and CPU architecture.                                                            |
+| `node`                      | Running Node.js version.                                                                          |
+| `surface`                   | Request surface: `gateway` or `cli`; the CLI preview uses `gateway`.                              |
+| `features.channels`         | Configured, not explicitly disabled channel IDs backed by public plugins in the inventory.        |
+| `features.providerFamilies` | Public provider IDs from configuration, auth profiles, and configured model references.           |
+| `features.plugins`          | Public plugin IDs from the enabled inventory, sorted alphabetically.                              |
+| `features.pluginsEnabled`   | Total plugins in that inventory, including plugins not named in `features.plugins`.               |
+| `features.sessionsLast24h`  | Retained session-creation events timestamped within the preceding 24 hours, not session activity. |
 
-OpenClaw names only plugins and channels that are bundled with OpenClaw or
-already appear in its official plugin catalog. Privately developed plugins are
-counted but never named because a private plugin name could identify its
-organization. Subtract `features.plugins.length` from `features.pluginsEnabled`
-to find the number of unnamed private plugins.
+Private plugins are never named. The reports do not show whether you used a plugin, channel, or provider.
 
-The sender and `openclaw telemetry show` use the same payload builder, so the
-JSON displayed by the CLI is the same payload the sender would use at that
-moment.
+<a id="what-is-never-collected" />
 
-Reports carry no identifier of any kind, which means they cannot be linked to
-each other. We can see that some install runs Telegram with Anthropic models; we
-cannot see that it is the same install as yesterday, and we cannot build a
-history of any single machine. That costs us retention analysis, and we consider
-it worth paying.
+### What is not sent or stored
 
-### What is never collected
+The update check and feature statistics never include message content, prompts, model names, API keys, credentials, secret references, file paths, hostnames, or account, user, installation, or machine identifiers.
 
-Neither request tier includes message content, prompts, model names, API keys,
-credentials, secret references, file paths, hostnames, account identifiers,
-user identifiers, or installation and machine identifiers. OpenClaw does not
-create a random UUID or other persistent request identifier, so daily requests
-cannot be linked through an OpenClaw-issued identifier.
+The hosted service does not store IP addresses, coordinates, postal codes, or hardware details in analytics. Cloudflare processes connection IP addresses, and the service uses them briefly for rate limiting.
 
-Anonymous feature statistics are separate from optional, operator-configured
-[OpenTelemetry export](/gateway/opentelemetry).
+<a id="turn-feature-statistics-on-or-off" />
 
-## Turn feature statistics on or off
-
-Enable or disable anonymous feature statistics at any time:
+## Turn anonymous feature statistics on or off
 
 ```bash
 openclaw telemetry on
 openclaw telemetry off
 ```
 
-You can also configure the same preference directly:
+Or set it in config:
 
 ```json5
 {
@@ -162,27 +142,30 @@ You can also configure the same preference directly:
 }
 ```
 
-Set `DO_NOT_TRACK=1` or `DO_NOT_TRACK=true` to force feature statistics off,
-even when `telemetry.enabled` is `true`. `DO_NOT_TRACK` does not disable the
-daily update check: OpenClaw sends the update-only `GET` request without a
-feature-statistics body.
+`DO_NOT_TRACK=1` (or `true`) turns off feature statistics and installation counting even when `telemetry.enabled` is `true`. See [Telemetry controls](#telemetry-controls) for what stays on.
+
+## Update outcomes
+
+After an update succeeds, fails, or rolls back, OpenClaw can send one report. This is **on by default** and only happens if the server supports it.
+
+A report contains:
+
+- the OpenClaw versions before and after, and the version now running
+- operating system, architecture, install method, and update channel
+- a rough duration
+- the check result, the failed stage, an error category, and whether it rolled back
+
+It does not contain identifiers, exact times, location, logs, paths, commands, config, plugins, providers, models, or error text. Development builds are not named.
+
+Reports are not retried, and at most one is sent per hour. A failed report does not affect the update. Records are kept for three months.
+
+Only the [full opt-out](#telemetry-controls) stops these reports. `openclaw telemetry off` and `DO_NOT_TRACK` do not.
 
 ## Automated environments
 
-OpenClaw sends nothing when it detects an automated environment, meaning the
-`CI` environment variable is set to a truthy value. Continuous integration jobs
-are not installations: they would outnumber real operators by orders of
-magnitude and make version and platform counts meaningless, and your pipeline
-should not report to us on every job.
-
-This applies to both tiers, so a CI job sends no update check and no feature
-statistics. Setting `OPENCLAW_TELEMETRY_ENDPOINT` overrides the suppression,
-because a configured endpoint means the run is deliberately exercising this
-path.
+When the `CI` environment variable is set, OpenClaw sends nothing to the hosted service. With a custom `OPENCLAW_TELEMETRY_ENDPOINT`, the daily check still runs in CI, but update outcomes do not.
 
 ## Disable every automatic update request
-
-To go fully dark, disable the existing startup update check:
 
 ```json5
 {
@@ -192,13 +175,10 @@ To go fully dark, disable the existing startup update check:
 }
 ```
 
-This stops both tiers and every automatic update request: no update request, no
-feature statistics, and no update notice, even when `update.auto.enabled` is
-`true`. Setting `OPENCLAW_NO_AUTO_UPDATE=1` also prevents automatic update
-requests and applies. Explicit update commands remain available when you choose
-to run them.
+`OPENCLAW_NO_AUTO_UPDATE=1` does the same. Both also stop automatic updates, even when `update.auto.enabled` is `true`. You can still update manually.
 
-See [Configuration reference](/gateway/configuration-reference#telemetry) for
-the full `telemetry` configuration and
-[Update configuration](/gateway/configuration-reference#update) for the
-automatic update-check controls.
+## Related
+
+- [Telemetry configuration](/gateway/config-observability#telemetry)
+- [Update configuration](/gateway/config-runtime#update)
+- [OpenTelemetry export](/gateway/opentelemetry)

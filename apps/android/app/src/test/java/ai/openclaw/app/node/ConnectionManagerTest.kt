@@ -50,6 +50,37 @@ class ConnectionManagerTest {
     )
 
   @Test
+  fun resolveTlsParamsForEndpoint_loopbackPreservesPinAndHintPolicy() {
+    val cases =
+      listOf(
+        Triple<String?, Boolean, String?>(" pinned ", false, null) to "pinned",
+        Triple<String?, Boolean, String?>(null, true, null) to null,
+        Triple<String?, Boolean, String?>(" \t ", true, null) to null,
+        Triple<String?, Boolean, String?>(null, false, "untrusted") to null,
+      )
+    for ((input, expectedFingerprint) in cases) {
+      val (storedFingerprint, tlsEnabled, advertisedFingerprint) = input
+      val endpoint =
+        GatewayEndpoint(
+          stableId = "_openclaw-gw._tcp.|local.|Loopback",
+          name = "Loopback",
+          host = "127.0.0.1",
+          port = 18789,
+          tlsEnabled = tlsEnabled,
+          tlsFingerprintSha256 = advertisedFingerprint,
+        )
+
+      assertEquals(
+        GatewayTlsParams(
+          expectedFingerprint = expectedFingerprint,
+        ),
+        ConnectionManager.resolveTlsParamsForEndpoint(endpoint, storedFingerprint, manualTlsEnabled = false),
+      )
+    }
+    assertNull(resolveDiscoveredTls(host = "127.0.0.1", storedFingerprint = " \t "))
+  }
+
+  @Test
   fun resolveTlsParamsForEndpoint_manualRespectsManualTlsToggle() {
     assertNull(resolveManualTls(host = "127.0.0.1", port = 443))
     assertTls(resolveManualTls(host = "127.0.0.1", port = 443, manualTlsEnabled = true))
@@ -138,9 +169,16 @@ class ConnectionManagerTest {
     )
     assertEquals(
       listOf(
+        "ui-desktop-commands",
         ConnectionManager.AGENT_KIND_CLIENT_CAPABILITY,
         ConnectionManager.INLINE_WIDGETS_CLIENT_CAPABILITY,
         ConnectionManager.USAGE_REFRESHING_CLIENT_CAPABILITY,
+        ConnectionManager.MODEL_SELECTION_POLICY_CLIENT_CAPABILITY,
+        "presence-deltas",
+        "session-scoped-stream-deltas",
+        "health-summary",
+        "question-form-message",
+        "personal-session-pins",
       ),
       options.caps,
     )
@@ -152,8 +190,15 @@ class ConnectionManagerTest {
 
     assertEquals(
       listOf(
+        "ui-desktop-commands",
         ConnectionManager.AGENT_KIND_CLIENT_CAPABILITY,
         ConnectionManager.USAGE_REFRESHING_CLIENT_CAPABILITY,
+        ConnectionManager.MODEL_SELECTION_POLICY_CLIENT_CAPABILITY,
+        "presence-deltas",
+        "session-scoped-stream-deltas",
+        "health-summary",
+        "question-form-message",
+        "personal-session-pins",
       ),
       options.caps,
     )
@@ -387,12 +432,10 @@ class ConnectionManagerTest {
     params: GatewayTlsParams?,
     expectedFingerprint: String? = null,
   ) {
-    assertEquals(expectedFingerprint, params?.expectedFingerprint)
-    assertEquals(false, params?.allowTOFU)
+    assertEquals(expectedFingerprint, requireNotNull(params).expectedFingerprint)
   }
 
   private fun assertTlsRequired(params: GatewayTlsParams?) {
-    assertEquals(true, params?.required)
     assertTls(params)
   }
 

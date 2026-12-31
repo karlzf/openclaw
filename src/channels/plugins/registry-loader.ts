@@ -1,33 +1,35 @@
-/**
- * Lazy channel registry value loader.
- *
- * Resolves plugin sub-surfaces from the request-scoped or process-root registry.
- */
-import type { PluginChannelRegistration } from "../../plugins/registry-types.js";
+import { readChannelRegistrationLookup } from "../../plugins/channel-registration-lookup.js";
+import type { PluginChannelRegistration, PluginRegistry } from "../../plugins/registry-types.js";
 import { getActivePluginRegistry } from "../../plugins/runtime.js";
 import { getPluginRuntimeGatewayRequestScope } from "../../plugins/runtime/gateway-request-scope.js";
 import type { ChannelId } from "./channel-id.types.js";
 
-type ChannelRegistryValueResolver<TValue> = (
-  entry: PluginChannelRegistration,
-) => TValue | undefined;
+export function channelRegistrationId(entry: PluginChannelRegistration): string {
+  return readChannelRegistrationLookup(entry).channelId ?? entry.plugin.id;
+}
 
-/**
- * Creates a lazy loader that resolves one value from the authoritative channel registry.
- */
+export function channelRegistrationAliases(
+  entry: PluginChannelRegistration,
+): readonly string[] | undefined {
+  return readChannelRegistrationLookup(entry).channelId === undefined
+    ? entry.plugin.meta.aliases
+    : readChannelRegistrationLookup(entry).channelAliases;
+}
+
+export function findChannelRegistration(
+  registry: PluginRegistry | null | undefined,
+  id: ChannelId,
+) {
+  return registry?.channels.find((entry) => channelRegistrationId(entry) === id);
+}
+
 export function createChannelRegistryLoader<TValue>(
-  resolveValue: ChannelRegistryValueResolver<TValue>,
+  resolveValue: (entry: PluginChannelRegistration) => TValue | undefined,
 ): (id: ChannelId) => Promise<TValue | undefined> {
   return async (id: ChannelId): Promise<TValue | undefined> => {
-    const resolveFromRegistry = (
-      registry: ReturnType<typeof getActivePluginRegistry>,
-    ): TValue | undefined => {
-      const pluginEntry = registry?.channels.find((entry) => entry.plugin.id === id);
-      return pluginEntry ? resolveValue(pluginEntry) : undefined;
-    };
-
-    return resolveFromRegistry(
-      getPluginRuntimeGatewayRequestScope()?.pluginRegistry ?? getActivePluginRegistry(),
-    );
+    const registry =
+      getPluginRuntimeGatewayRequestScope()?.pluginRegistry ?? getActivePluginRegistry();
+    const pluginEntry = findChannelRegistration(registry, id);
+    return pluginEntry ? resolveValue(pluginEntry) : undefined;
   };
 }

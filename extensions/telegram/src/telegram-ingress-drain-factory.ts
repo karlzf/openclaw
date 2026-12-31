@@ -1,30 +1,28 @@
-// Telegram plugin module builds transport-shared durable ingress monitors.
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { readRuntimeConfig as getRuntimeConfig } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { TelegramBotInfo } from "./bot-info.js";
-import {
-  runWithTelegramUpdateProcessingFrame,
-  type TelegramMessageProcessingResult,
-} from "./bot-processing-outcome.js";
+import { runWithTelegramUpdateProcessingFrame } from "./bot-processing-outcome.js";
 import { startTelegramCallbackQueryAnswer } from "./callback-query-answer-state.js";
+import { TELEGRAM_STOP_CALLBACK_DATA } from "./native-command-callback-data.js";
 import {
   createTelegramIngressMonitor,
   resolveTelegramAdoptionStallTimeoutMs,
-  type TelegramIngressDrainLifecycle,
 } from "./telegram-ingress-drain.js";
 import { openTelegramIngressQueue } from "./telegram-ingress-spool.js";
+import { readTelegramWidgetQueryId, telegramWidgetApi } from "./widgets/widget-bot-api.js";
 
 type TelegramSpooledBot = {
+  nativeCommandNames?: ReadonlyMap<string, string>;
   handleUpdate: (update: never) => Promise<void>;
   api: {
     answerCallbackQuery: (callbackQueryId: string) => Promise<unknown>;
+    raw: object;
   };
 };
 
 type CreateTelegramTransportIngressMonitorParams = {
-  spoolDir: string;
+  stateDir?: string;
   bot: TelegramSpooledBot;
-  cfg: OpenClawConfig;
   accountId: string;
   botInfo?: TelegramBotInfo;
   adoptionStallTimeoutMs?: number;
@@ -32,46 +30,37 @@ type CreateTelegramTransportIngressMonitorParams = {
   onLog?: (message: string) => void;
   onError?: (error: unknown) => void;
   abortSignal?: AbortSignal;
-  /**
-   * Optional override for full dispatch (tests). Default: bot.handleUpdate under
-   * the drain lifecycle via bot-message spooled replay path.
-   */
-  dispatchUpdate?: (
-    update: unknown,
-    lifecycle: TelegramIngressDrainLifecycle,
-  ) => Promise<TelegramMessageProcessingResult | void>;
 };
 
-/**
- * One monitor for polling + webhook: channel-owned append, shared claim →
- * dispatch with turnAdoptionLifecycle → complete at adoption.
- */
 export function createTelegramTransportIngressMonitor(
   params: CreateTelegramTransportIngressMonitorParams,
 ) {
-  const queue = openTelegramIngressQueue(params.spoolDir);
+  const queue = openTelegramIngressQueue(params);
   const adoptionStallTimeoutMs = resolveTelegramAdoptionStallTimeoutMs({
     configured: params.adoptionStallTimeoutMs,
     env: process.env,
   });
   return createTelegramIngressMonitor({
     queue,
-    cfg: params.cfg,
+    getConfig: getRuntimeConfig,
     accountId: params.accountId,
     botInfo: params.botInfo,
+    nativeCommandNames: params.bot.nativeCommandNames,
     adoptionStallTimeoutMs,
     ...(params.pollIntervalMs === undefined ? {} : { pollIntervalMs: params.pollIntervalMs }),
     ...(params.onLog ? { onLog: params.onLog } : {}),
     ...(params.onError ? { onError: params.onError } : {}),
     ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
-    // Core runs this after append commit and before claim, so callback acknowledgement
-    // cannot erase Telegram's redelivery path or wait behind the handler lane.
     onDurableAdmission: (update, context) => {
-      if (!isRecord(update)) {
+      const widgetQueryId = readTelegramWidgetQueryId(update);
+      if (widgetQueryId && context.isNew) {
+        void telegramWidgetApi(params.bot.api)
+          .answerWidgetQuery({ widget_query_id: widgetQueryId })
+          .catch((error: unknown) => params.onError?.(error));
         return;
       }
-      const callbackQuery = update.callback_query;
-      if (!isRecord(callbackQuery)) {
+      const callbackQuery = isRecord(update) ? update.callback_query : undefined;
+      if (!isRecord(callbackQuery) || callbackQuery.data === TELEGRAM_STOP_CALLBACK_DATA) {
         return;
       }
       const callbackQueryId = callbackQuery.id;
@@ -80,12 +69,7 @@ export function createTelegramTransportIngressMonitor(
       }
       void startTelegramCallbackQueryAnswer(params.bot, callbackQueryId, context.isNew);
     },
-    dispatch: async (update, lifecycle) => {
-      if (params.dispatchUpdate) {
-        return await params.dispatchUpdate(update, lifecycle);
-      }
-      // grammY returns void, so carry its middleware-owned outcome back to durable ingress.
-      // The spooled lifecycle remains on its existing frame for complete-at-adoption.
+    dispatch: async (update) => {
       const { result } = await runWithTelegramUpdateProcessingFrame(async () => {
         await params.bot.handleUpdate(update as never);
       });

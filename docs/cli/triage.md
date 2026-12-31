@@ -9,87 +9,149 @@ title: "Triage"
 
 # `openclaw triage`
 
-Collect sanitized diagnostics and open a coding agent on this machine to diagnose, repair, and verify this OpenClaw installation.
+Collect sanitized diagnostics and open a coding agent on this machine to diagnose
+and repair OpenClaw.
 
 ```bash
 openclaw triage
-```
-
-In an interactive terminal, triage starts the first directly launchable agent on `PATH` in this detection order: Claude Code (`claude`), Codex (`codex`), OpenCode (`opencode`), then Pi (`pi`). It prints the selected agent and passes a bounded repair prompt directly, without a picker. The agent uses its existing authentication, sandbox, and approval settings.
-
-Choose a particular agent with `--agent`, or collect diagnostics without starting one with `--json` or `--non-interactive`:
-
-```bash
 openclaw triage --agent codex
 openclaw triage --json
 openclaw triage --non-interactive
 ```
 
-The prompt includes the OpenClaw version, platform, Node.js version, prioritized Doctor findings with repair hints, and the diagnostics archive path. The archive contains sanitized config, best-effort Gateway status and health snapshots, operational log summaries, and available stability diagnostics. If the Gateway is unreachable, triage still writes the archive with available local diagnostics and records snapshot failures inside it. Doctor or export failures are recorded in the prompt so the agent can still investigate.
+In an interactive terminal, triage starts the first coding agent it finds, without
+asking. With `--json` or `--non-interactive`, or without a terminal, it only saves
+the diagnostics and prints the commands to start an agent yourself.
 
-The diagnostics archive excludes secrets, tokens, raw chat payloads, and raw logs. Failed-update prompts include bounded, sanitized diagnostic excerpts, with secrets and local paths redacted before truncation. Paths inside the prompt are shown relative to `~` or `$OPENCLAW_STATE_DIR`; the saved prompt path, archive path, and printed handoff commands retain the real absolute paths needed by your shell. Diagnostic collection is read-only. A launched agent is asked to repair autonomously within its existing permissions and preserve configuration, history, and databases.
-
-The archive's config summary counts agent, plugin, and channel entries declared in the saved file. Shared channel settings and `$include` directives are excluded from those counts; diagnostics do not expand included files.
-
-## Failed update recovery
-
-Interactive update recovery uses this same handoff after the updater releases its maintenance state. It starts from the captured update failure and defers fresh Doctor checks and archive collection to the repair agent, so checks against the broken installation do not delay the handoff. The agent starts in the operator's captured working directory, or their OS home if that directory was removed or became inaccessible. Absolute installation selectors still identify the state, config, and default workspace to repair, even when the state directory cannot be accessed or created.
-
-The prompt preserves the original error, before and after versions, and recorded recovery state ahead of current Doctor findings. It includes up to three failed or interrupted steps, excluding advisory Doctor results, with bounded excerpts from both stderr and stdout. It also retains bounded plugin failures and the terminal Doctor warning. The failure record is limited to 4 KiB and the whole prompt to 8 KiB. A healthy Doctor check does not erase the failed attempt, and an absent restart-safety verdict remains unknown.
-
-Updates using `--yes`, JSON output, or a non-interactive session prepare diagnostics without starting a coding agent. Initial argument, ownership, and installation refusals remain outside this recovery flow. For a background or Control UI update failure, use the installation-specific command printed on the Gateway host, or run `openclaw triage` there. Standalone triage reads a pending failed-update notification without consuming it or creating a state database; delivery routes and continuation instructions are excluded.
-
-Use `--update-result <path>` to include an updater's saved failure artifact. Triage reads at most 8 KiB of valid UTF-8 JSON and validates the failure record. Its printed embedded handoff command uses a sanitized support export, so it remains usable after a temporary updater input is deleted. Interactive handoffs with a captured failure defer fresh diagnostics; JSON and forced non-interactive runs still collect them.
-
-The repair prompt directs the agent to preserve migrated state, investigate before rolling back or restarting, and verify the intended installation plus Gateway health and RPC connectivity after repair. A successful agent exit does not change the original updater failure into a successful update.
-
-## Installation target and embedded handoff
-
-Triage captures the diagnosed installation's resolved state directory, exact config path, and default workspace, including custom paths and named profiles. Local shell commands receive these as `OPENCLAW_STATE_DIR`, `OPENCLAW_CONFIG_PATH`, and `OPENCLAW_WORKSPACE_DIR`, so archive references and default workspace checks resolve against the diagnosed installation even when its selectors were implicit. An authored workspace in the installation's config still takes precedence over its default workspace. The embedded agent keeps its own config snapshot, sessions, execution cwd, and temporary run state separate; in-process config and session tools refer to that temporary run. Use local shell commands to inspect or repair the diagnosed installation.
-
-`openclaw triage --run` explicitly requests one embedded OpenClaw agent turn. It first verifies the configured model with a live inference check. This route requires a working OpenClaw model configuration and an interactive terminal.
-
-Embedded triage supports local OpenClaw tools, local CLI harness children, and local Codex native shells over stdio or a local Unix socket. It refuses WebSocket app-server connections, including loopback URLs that may forward to another host, because they cannot establish where native commands execute. Ordinary Codex runs without a triage installation target retain WebSocket support. Selected ACP turns, OpenClaw-provisioned sandboxes, remote/node execution, and a Codex app-server with `remoteWorkspaceRoot` are also unsupported for this local target. Use stdio, a local Unix socket, or the saved external/manual handoff on this machine. Triage does not redirect unsupported routes onto the host or relax native sandbox and approval policy.
-
-On Windows, recognized npm `.cmd` and `.bat` shims launch their Node.js or native executable entrypoint directly, preserving the interactive terminal. Node.js entrypoints require the running Node.js runtime or `node.exe` on `PATH`. Custom wrappers that require a shell remain manual handoffs. An explicit `--agent` that is missing or manual-only exits non-zero without selecting a different agent.
-
-## Manual handoff
-
-Non-interactive sessions, JSON output, and installations without a directly launchable coding agent provide commands for an external diagnostic turn or the explicit embedded route. Saved external prompts are read from stdin, so quotes and multiline text do not depend on native command-line argument parsing. On macOS and Linux, the commands look like this:
-
-```bash
-env OPENCLAW_STATE_DIR='<state-dir>' OPENCLAW_CONFIG_PATH='<config-path>' OPENCLAW_WORKSPACE_DIR='<default-workspace-dir>' claude -p < '<prompt-path>'
-env OPENCLAW_STATE_DIR='<state-dir>' OPENCLAW_CONFIG_PATH='<config-path>' OPENCLAW_WORKSPACE_DIR='<default-workspace-dir>' codex exec --skip-git-repo-check - < '<prompt-path>'
-env OPENCLAW_STATE_DIR='<state-dir>' OPENCLAW_CONFIG_PATH='<config-path>' OPENCLAW_WORKSPACE_DIR='<default-workspace-dir>' opencode run < '<prompt-path>'
-env OPENCLAW_STATE_DIR='<state-dir>' OPENCLAW_CONFIG_PATH='<config-path>' OPENCLAW_WORKSPACE_DIR='<default-workspace-dir>' pi --print < '<prompt-path>'
-env OPENCLAW_STATE_DIR='<state-dir>' OPENCLAW_CONFIG_PATH='<config-path>' OPENCLAW_WORKSPACE_DIR='<default-workspace-dir>' openclaw triage --run
-```
-
-A captured update failure adds `--update-result <saved-failure-path>` to the embedded command. The external commands use their agent's normal non-interactive tool policy; triage does not bypass permission prompts. Use `openclaw triage --agent <name>` to start an interactive session.
-
-Printed Windows commands target PowerShell, including Windows PowerShell 5.1. They read saved prompts as UTF-8, preserve literal paths, and restore your installation selectors after the command completes. WSL uses POSIX shell commands.
-
-JSON output also includes `detectedAgents`, listing the external agents found on `PATH`. JSON output, non-TTY sessions, and `--non-interactive` never start an agent, even with `--agent`. The Codex command works outside a Git checkout; it does not change Codex sandbox or approval settings.
-
-## Output and exit codes
-
-The prompt is written to `logs/support/` inside the state directory with owner-only permissions, alongside the diagnostics archive and sanitized update failure when available. Prompt and archive paths are printed, and `--json` returns them plus finding counts by severity and handoff commands.
-
-If a support artifact cannot be saved, triage reports the storage error and still passes the in-memory prompt to an available interactive agent, including an explicitly requested embedded turn. It does not report a saved prompt path for a failed write. JSON output, non-interactive sessions, and sessions without a launchable handoff retain a non-zero artifact failure; they never start an agent automatically.
-
-A launched external agent inherits the current environment with the captured installation's state, config, and default workspace selectors pinned. The printed commands pin the same selectors and preserve shell quoting. External agents still control their own shell environment and execution policy; keep the handoff on this machine. Triage exits with the launched agent's exit code. If the agent cannot start, triage prints its manual command and exits non-zero; it does not try another provider. A failed embedded inference check, unsupported execution route, or `--run` without an interactive terminal also exits non-zero. Saved prompts and manual handoff commands remain available.
+<Warning>
+The agent runs with your own account and its own permission settings, and it is
+asked to repair the installation without further prompts. Triage does not limit
+what it can do.
+</Warning>
 
 ## Options
 
-| Option                   | Effect                                                                                     |
-| ------------------------ | ------------------------------------------------------------------------------------------ |
-| `--json`                 | Emit prompt and archive paths, finding counts, detected agents, and commands.              |
-| `--no-export`            | Skip the diagnostics archive; still prepare the prompt and use the selected handoff route. |
-| `--agent <name>`         | Select `claude`, `codex`, `opencode`, or `pi` instead of automatic detection.              |
-| `--run`                  | Run one embedded agent turn after checking the model in an interactive terminal.           |
-| `--non-interactive`      | Prepare diagnostics without prompting or starting an agent, including on a terminal.       |
-| `--update-result <path>` | Include the bounded update-failure JSON diagnostics artifact written by the updater.       |
+| Option                   | Effect                                                                                                                         |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| `--agent <name>`         | Select `agy`, `claude`, `codex`, `cursor`, `grok`, `kimi`, `muse`, `opencode`, `pi`, or `qwen` instead of automatic detection. |
+| `--run`                  | Use OpenClaw's own model for one repair turn. Cannot be combined with `--json`, `--non-interactive`, or `--agent`.             |
+| `--json`                 | Print prompt and archive paths, finding counts, detected agents, and commands.                                                 |
+| `--non-interactive`      | Save diagnostics without starting an agent, even in a terminal.                                                                |
+| `--no-export`            | Skip the diagnostics archive.                                                                                                  |
+| `--update-result <path>` | Include the failure file that a failed update saved.                                                                           |
 
-`--run` cannot be combined with `--json`, `--non-interactive`, or `--agent`.
+## Supported agents
 
-Related: [Doctor](/cli/doctor), [Gateway](/cli/gateway), and [Troubleshooting](/help/troubleshooting).
+Agents are detected on `PATH` in this order:
+
+| Agent                  | Command        | Notes                                                                                                       |
+| ---------------------- | -------------- | ----------------------------------------------------------------------------------------------------------- |
+| Codex                  | `codex`        |                                                                                                             |
+| Claude Code            | `claude`       | Starts in safe mode when supported: no custom hooks, plugins, skills, MCP servers, or project instructions. |
+| Pi                     | `pi`           |                                                                                                             |
+| OpenCode               | `opencode`     |                                                                                                             |
+| Muse Code              | `muse`         |                                                                                                             |
+| Grok Build             | `grok`         |                                                                                                             |
+| Cursor                 | `cursor-agent` | Needs the `cursor-agent` command from Cursor's CLI installer. Select it with `--agent cursor`.              |
+| Kimi Code              | `kimi`         | Runs one prompt and approves its own tool calls automatically.                                              |
+| Qwen Code              | `qwen`         |                                                                                                             |
+| Google Antigravity CLI | `agy`          | Install and sign in to the [official CLI](https://antigravity.google/docs/cli/install/) first.              |
+
+Each agent must already be signed in. If the agent you name is missing or cannot
+start, triage exits non-zero and does not try another one.
+
+## What is collected
+
+The prompt contains the OpenClaw and Node.js versions, platform, Doctor findings,
+and the archive path. The archive contains sanitized config, Gateway status and
+health, log summaries, and stability data. An unreachable Gateway does not stop
+collection.
+
+Secrets, tokens, raw chat text, and raw logs are left out. Phone numbers, email
+addresses, and user or chat IDs become numbered placeholders. Failed-update
+prompts include short, redacted command output.
+
+Files are saved in `logs/support/` in the state directory, readable only by you.
+
+## Failed update recovery
+
+When an update fails in an interactive terminal, OpenClaw offers to start an agent.
+It shows what it will run and asks for confirmation. Only Yes starts the agent. Any
+other answer, or 30 seconds without one, keeps the diagnostics and prints the next
+command.
+
+The repair agent is told to preserve your data, and to check the installation and
+Gateway afterwards. The original update still counts as failed.
+
+<a id="automatic-failure-handoff" />
+
+### Unattended failure diagnostics
+
+Updates with `--yes`, with JSON output, or without a terminal never start an agent.
+Gateway startup failures do not either. They save diagnostics and print this
+command:
+
+```bash
+openclaw triage --run --update-result <path>
+```
+
+Run it in an interactive terminal on the Gateway host. Keep the environment
+variables printed with it, because they select the installation to repair.
+
+<a id="installation-target-and-embedded-handoff"></a>
+
+## Repair with OpenClaw's own model
+
+`openclaw triage --run` runs one repair turn with a model configured in OpenClaw. It
+needs an interactive terminal. The turn is limited to five minutes and 40 tool
+calls, and the whole run to ten minutes. If no configured model works, run
+`openclaw onboard` or use an external agent.
+
+- Commands run without approval prompts. File tools are limited to the
+  installation, but shell commands are not sandboxed.
+- Your exec and tool denies still apply. With `exec-denied-by-policy`, use an
+  external agent.
+- It does not run when exec is configured for a sandbox, node, or remote host.
+- The agent is told not to edit credentials, delete state, or restart services.
+
+Triage checks the installation before and after the turn:
+
+| Result               | Meaning                                                                                       |
+| -------------------- | --------------------------------------------------------------------------------------------- |
+| **already resolved** | The first check found nothing to repair.                                                      |
+| **repaired**         | The checks pass after the turn.                                                               |
+| **unrepaired**       | Problems remain, or triage could not confirm the update. The agent's own claim is not enough. |
+
+After a failed update, a clean Doctor run is not enough: triage also needs a
+completed update and a healthy managed Gateway. If triage cannot tell which
+version the update was for, check `openclaw update status --json`, then run
+[`openclaw update repair`](/cli/update/repair-and-recovery#update-repair). Do the
+same when a package activation is still pending.
+
+If cleanup after the turn fails, stop any leftover work before you retry in a new
+terminal process.
+
+## Manual handoff
+
+Without a terminal, triage prints a command for one agent. `--json` returns the
+commands for all of them. They look like this on macOS and Linux:
+
+```bash
+env OPENCLAW_STATE_DIR='<state-dir>' OPENCLAW_CONFIG_PATH='<config-path>' OPENCLAW_WORKSPACE_DIR='<default-workspace-dir>' codex exec --skip-git-repo-check - < '<prompt-path>'
+```
+
+Keep the environment variables: they point the agent at the right installation. On
+Windows, the printed commands are for PowerShell. Run them on the same machine.
+
+## Exit codes
+
+- With an external agent, triage returns the agent's exit code.
+- With `--run`: `0` resolved, `2` out of time, `1` anything else.
+- Triage also exits non-zero when the agent cannot start or diagnostics cannot be
+  saved.
+
+## Related
+
+- [Doctor](/cli/doctor)
+- [Gateway](/cli/gateway)
+- [Troubleshooting](/help/troubleshooting)

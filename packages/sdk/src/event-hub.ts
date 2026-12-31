@@ -1,20 +1,15 @@
-// OpenClaw SDK module implements event hub behavior.
 import type { GatewayEvent } from "./types.js";
 
-// Async event hub with bounded replay for SDK event streams.
 type Listener<T> = (event: T) => void;
 
-/** Replay settings for EventHub streams. */
 type EventHubOptions = {
   replayLimit?: number;
 };
 
-/** Per-stream options for including replayed events. */
 type EventStreamOptions = {
   replay?: boolean;
 };
 
-/** Small publish/subscribe hub used by SDK transports and normalized events. */
 export class EventHub<T> {
   private readonly replayLimit: number;
   private readonly replayEvents: T[] = [];
@@ -66,8 +61,10 @@ export class EventHub<T> {
   stream(filter?: (event: T) => boolean, options: EventStreamOptions = {}): AsyncIterable<T> {
     return {
       [Symbol.asyncIterator]: (): AsyncIterator<T> => {
-        const queue: T[] = options.replay ? this.snapshot(filter) : [];
+        let queue: (T | undefined)[] = options.replay ? this.snapshot(filter) : [];
+        let queueHead = 0;
         let stopped = false;
+        let returned = false;
         let streamError: unknown;
         let hasStreamError = false;
         type PendingRead = {
@@ -76,7 +73,13 @@ export class EventHub<T> {
           wake: () => void;
         };
         const pendingReads: PendingRead[] = [];
-        const finishPendingReads = () => {
+        const cleanup = () => {
+          if (stopped) {
+            return;
+          }
+          stopped = true;
+          queue.length = 0;
+          this.listeners.delete(listener);
           for (const pending of pendingReads.splice(0)) {
             this.waiters.delete(pending.wake);
             if (hasStreamError) {
@@ -88,25 +91,20 @@ export class EventHub<T> {
             }
           }
         };
-        const cleanup = () => {
-          if (stopped) {
-            return;
-          }
-          stopped = true;
-          this.listeners.delete(listener);
-          finishPendingReads();
-        };
         const listener = (event: T) => {
           let matches: boolean;
           try {
             matches = !filter || filter(event);
           } catch (error) {
+            if (returned) {
+              return;
+            }
             streamError = error;
             hasStreamError = true;
             cleanup();
             return;
           }
-          if (!matches) {
+          if (!matches || stopped) {
             return;
           }
           const pending = pendingReads.shift();
@@ -122,19 +120,19 @@ export class EventHub<T> {
 
         return {
           next: async (): Promise<IteratorResult<T>> => {
-            if (stopped) {
-              if (hasStreamError) {
-                throw streamError;
-              }
-              if (this.hasCloseError) {
-                throw this.closeError;
-              }
+            if (returned) {
               return { done: true, value: undefined };
             }
-            if (queue.length > 0) {
-              return { done: false, value: queue.shift() as T };
+            if (!stopped && queueHead < queue.length) {
+              const value = queue[queueHead] as T;
+              queue[queueHead++] = undefined;
+              if (queueHead >= 1024 && queueHead * 2 >= queue.length) {
+                queue = queue.slice(queueHead);
+                queueHead = 0;
+              }
+              return { done: false, value };
             }
-            if (!this.closed) {
+            if (!stopped && !this.closed) {
               return await new Promise<IteratorResult<T>>((resolve, reject) => {
                 const pending: PendingRead = {
                   resolve,
@@ -146,12 +144,18 @@ export class EventHub<T> {
               });
             }
             cleanup();
+            if (hasStreamError) {
+              throw streamError;
+            }
             if (this.hasCloseError) {
               throw this.closeError;
             }
             return { done: true, value: undefined };
           },
           return: async (): Promise<IteratorResult<T>> => {
+            returned = true;
+            streamError = undefined;
+            hasStreamError = false;
             cleanup();
             return { done: true, value: undefined };
           },

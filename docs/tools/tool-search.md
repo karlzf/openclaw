@@ -1,228 +1,191 @@
 ---
 summary: "Tool Search: compact large OpenClaw tool catalogs behind search, describe, and call"
 title: "Tool Search"
+doc-schema-version: 1
 read_when:
   - You want OpenClaw agents to use a large tool catalog without adding every tool schema to the prompt
   - You want OpenClaw tools, MCP tools, and client tools exposed through one compact runtime surface
   - You are implementing or debugging tool discovery for OpenClaw runs
 ---
 
-Tool Search is an experimental OpenClaw agent runtime feature. It gives agents one
-compact way to discover and call large tool catalogs. It is useful when the run
-has many available tools but the model is likely to need only a few of them.
+Tool Search lets OpenClaw agents discover and call large tool catalogs without
+sending every tool schema to the model.
 
-This page documents OpenClaw Tool Search. It is not the Codex-native tool
-search or dynamic-tools surface. Codex-native code mode, tool search, deferred
-dynamic tools, and nested tool calls are stable Codex harness surfaces and do
-not depend on `tools.toolSearch`.
+It is on by default for OpenClaw embedded and Copilot runs. Every allowed tool stays
+available. [Code Mode](/tools/code-mode) takes precedence when it is active. Change the global setting in
+**Settings → Agents → Agent defaults → Tools → Tool Search**; changes apply to future
+replies without a Gateway restart.
 
-For the generic OpenClaw runtime that exposes a QuickJS-WASI `exec`/`wait`
-surface instead of Tool Search controls, see [Code Mode](/tools/code-mode).
+With only a few tools, Tool Search can cost more than it saves. Set
+`tools.toolSearch: false` to send all schemas directly.
 
-When enabled for OpenClaw runs, the model automatically receives a bounded
-directory of the available trusted tool names and descriptions. By default, it
-also receives one `tool_search_code` tool, plus any direct-only tools whose
-structured results cannot cross the compact bridge. The code tool runs a short
-JavaScript body in an isolated Node subprocess with an `openclaw.tools` bridge:
+To send all allowed schemas directly for one agent, set
+`agents.entries.<id>.tools.toolSearch: false`. Set it to `true` to enable Tool Search
+even when it's off globally. Omit it to inherit the global behavior. This switch
+doesn't change permissions, global selectors or limits. Code Mode still takes precedence.
 
-```js
-const hits = await openclaw.tools.search("create a GitHub issue");
-const tool = await openclaw.tools.describe(hits[0].id);
-return await openclaw.tools.call(tool.id, {
-  title: "Crash on startup",
-  body: "Steps to reproduce...",
-});
-```
+Other runtimes:
 
-The catalog can include catalog-eligible OpenClaw tools, plugin tools, MCP
-tools, and client-provided tools. The directory gives the model an idea of
-which trusted capabilities it can discover without exposing every cataloged
-schema up front. It also explains that policy-approved MCP and client tools
-may be discoverable. Their untrusted names and descriptions are not copied into
-the system prompt. Instead, the model searches compact descriptors, describes
-one selected tool when it needs the exact schema, and calls that tool through
-OpenClaw. Direct-only tools remain model-visible and are not added to the
-catalog.
+- **Codex harness** uses its own code mode, tool search, and deferred tools, independent of `tools.toolSearch`.
+- **Claude CLI** uses Claude's native `ToolSearch` for deferred MCP tools. Only the enabled/disabled setting applies. See [CLI backends](/gateway/cli-backends#keeping-claude-code-orchestration-tools-on-managed-turns).
+- **Native ACP agents** that receive OpenClaw tools over the `openclaw` MCP server get the controls in `tools` mode. See [OpenClaw tools in native chat](/tools/acp-agents-setup#openclaw-tools-in-native-chat).
 
-Codex harness runs do not receive these experimental OpenClaw Tool Search
-controls. OpenClaw passes product capabilities to Codex as dynamic tools, and
-Codex owns the stable native code mode, native tool search, deferred dynamic
-tools, and nested tool calls.
+## What the model sees
 
-## How a turn runs
+- A directory of trusted tool names, up to 18,000 characters. Names that do not fit stay searchable and callable.
+- The structured controls `tool_search`, `tool_describe`, and `dispatch_action`.
+- Full schemas for direct-only tools (`catalogMode: "direct-only"`), core coding primitives, and tools the run's delivery policy requires.
+- `web_search`, when configured, enabled, and allowed. Local models on the native Ollama transport also keep `web_fetch`, `memory_search`, and `memory_get` direct.
+- `progress_card` on the default runner, and the `message` tool, when enabled. On the default runner, `message` lists its everyday fields and names the rest; `tool_describe` returns its full schema. Calls are checked against the full schema. If `tools.toolSearch` selectors keep `message` out of the catalog, its full schema is listed.
+- In `tools` mode, a separate [MCP tool directory](#mcp-tool-directory).
 
-At planning time the OpenClaw embedded runner builds the effective catalog for the
-run:
+Client-provided tools can only be found by search.
 
-1. Resolve the active tool policy for the agent, profile, sandbox, and session.
-2. List eligible OpenClaw and plugin tools.
-3. List eligible MCP tools through the session MCP runtime.
-4. Add eligible client tools supplied for the current run.
-5. Keep core coding primitives and direct-only tools model-visible and index
-   compact descriptors for the remaining catalog-eligible tools.
-6. Add a deterministic, bounded, policy-filtered capability directory to the
-   cache-stable system-prompt prefix.
-7. Expose the OpenClaw code bridge, the structured fallback tools, or the
-   compact directory surface alongside those stable, directly callable tools.
-
-At execution time every real tool call returns to OpenClaw. The isolated Node
-runtime does not hold plugin implementations, MCP client objects, or secrets.
-`openclaw.tools.call(...)` crosses the bridge back into the Gateway, where the
-normal policy, approval, hook, logging, and result handling still apply.
-
-## Modes
-
-`tools.toolSearch` has three model-facing modes:
-
-- `code`: exposes `tool_search_code`, the default compact JavaScript bridge,
-  alongside the capability directory and direct-only tools.
-- `tools`: exposes `tool_search`, `tool_describe`, and `tool_call` as plain
-  structured tools for providers that should not receive code, alongside the
-  capability directory and direct-only tools.
-- `directory`: exposes `tool_search`, `tool_describe`, and `tool_call` plus a
-  bounded, cache-stable prompt directory. Core coding primitives, direct-only
-  tools, and tools required by the run's delivery policy remain visible; other
-  schemas stay deferred.
-
-All modes use the same policy-filtered catalog and normal OpenClaw execution
-path. Tools marked `catalogMode: "direct-only"` stay outside that catalog and
-remain model-visible. If the current runtime cannot launch the isolated Node code-mode child
-process, the default `code` mode falls back to `tools` before catalog
-compaction. In `directory` mode, client-provided tools stay directly visible
-for the current run while OpenClaw tools, plugin tools, and MCP tools can be
-compacted behind the directory catalog. A direct call to an exact hidden
-directory name is hydrated from that same authorized catalog before execution.
-
-All modes are experimental. Prefer direct tool exposure for small OpenClaw tool
-catalogs, and prefer the Codex-native stable surfaces for Codex harness runs.
-
-There is no separate source-selection config. When Tool Search is enabled, the
-catalog includes catalog-eligible OpenClaw, MCP, and client tools after normal
-policy filtering; direct-only tools are retained separately.
-
-## Why this exists
-
-Large catalogs are useful but expensive. Sending every tool schema to the model
-makes the request larger, slows planning, and increases accidental tool
-selection.
-
-Tool Search changes the shape:
-
-- direct tools: the model sees every selected schema before the first token
-- Tool Search code mode: the model sees one compact code tool, a bounded
-  capability directory, a short API contract, and any direct-only tools
-- Tool Search tools mode: the model sees three compact structured fallback
-  tools, the same capability directory, and any direct-only tools
-- Tool Search directory mode: the model sees a bounded directory plus
-  search/describe/call controls, policy-required direct tools, and any
-  direct-only tools
-- during the turn: the model can load remaining schemas as needed
-
-Direct tool exposure is still the right default for small catalogs. Tool Search
-is best when one run can see many tools, especially from MCP servers or
-client-provided app tools.
-
-The capability directory is sorted by tool name, limited to 18,000 characters,
-and built from the already policy-filtered catalog. OpenClaw reuses the
-rendered directory for an unchanged catalog snapshot and places it above the
-system-prompt cache boundary. User messages, per-turn tool guesses, session
-identifiers, and untrusted MCP or client metadata do not enter the directory.
-This keeps repeated turns eligible for prompt KV-cache reuse. When the
-authorized catalog changes, OpenClaw builds a new directory for the new
-snapshot.
-
-## API
-
-`openclaw.tools.search(query, options?)`
-
-Searches the effective catalog for the current run.
-
-Queries must be written in English. Ranking is lexical (Okapi BM25 over tool
-names, descriptions, and first-party parameter names and descriptions), with
-light English stemming so `scheduling` reaches a tool described as `Schedule a
-recurring task`, and a small intent expansion so `look up the price` reaches one
-described as `Search the web`. Tool names and descriptions are written in English,
-so a query in another language will usually match nothing. It is not rejected —
-a catalog may legitimately describe a tool in another script — but it is also no
-longer answered with an arbitrary slice of the catalog presented as if it were
-ranked, which is what the previous scorer did whenever a query produced no
-usable terms. Both `tool_search` and the code-mode bridge state this
-requirement in their model-facing descriptions.
-
-Untrusted parameter schemas are never indexed. MCP and client tools are matched
-on name and description only, which is the same boundary that defers their input
-signatures as `input: "unknown"`.
-
-Results are compact and safe
-to put back into prompt context. Each hit includes a bounded TypeScript-style
-`input` signature, such as `{ id: string; mode?: "drip" | "flood" }`, so the
-model can skip `describe` when that signature is sufficient. A trusted
-OpenClaw core or plugin tool may also include a compact `output` hint, such as
-`Array<{ id: string; paid: boolean }>`. MCP and client output-schema claims are
-not promoted into this trusted hint. Their untrusted input schemas are also
-deferred as `input: "unknown"`; use `describe` before calling them. Open,
-oversized, or otherwise partial output schemas omit the hint and remain
-available through `describe` instead.
-
-```js
-const hits = await openclaw.tools.search("calendar event", { limit: 5 });
-```
-
-`openclaw.tools.describe(id)`
-
-Loads full metadata for one search result, including the exact input schema and
-the trusted full `outputSchema` when the tool declares one.
-
-```js
-const calendarCreate = await openclaw.tools.describe("mcp:calendar:create_event");
-```
-
-`openclaw.tools.call(id, args)`
-
-Calls a selected tool through OpenClaw and returns the raw `{ tool, result }`
-envelope. JSON-returning tools normally place their value in
-`result.details`. OpenClaw validates a trusted core or plugin tool's declared
-input schema before execution. Missing required arguments, incorrect types,
-and forbidden properties return actionable tool errors instead of executing
-the tool; misspelled properties include a suggested parameter when available.
-If a trusted tool also declares `outputSchema`, OpenClaw compiles that schema
-before execution and validates final `details` after normal tool hooks before
-returning the catalog call. MCP and client-owned schemas remain deferred to
-their owning execution boundary.
-
-In structured mode, `tool_call` also repairs flattened target arguments from
-local models. It preserves target fields such as `id` and `name`, and rejects
-ambiguous tool selectors instead of calling the wrong tool. Nest target
-arguments under `args` when a target field matches another cataloged tool.
-
-```js
-await openclaw.tools.call(calendarCreate.id, {
-  summary: "Planning",
-  start: "2026-05-09T14:00:00Z",
-});
-```
-
-Tool authors declare output contracts on the tool's `outputSchema` property.
-It describes `AgentToolResult.details`, not rendered content blocks. Include
-all non-throwing variants or omit it for unstable results. See
-[Code Mode output contracts](/tools/code-mode#declared-output-contracts) and
-[Tool plugins](/plugins/tool-plugins#output-contracts).
-
-The structured fallback mode exposes the same operations as tools:
-
-- `tool_search`
-- `tool_describe`
-- `tool_call`
-
-`tool_search` accepts either the existing single-query shape or a batch of
-independent queries:
+OpenClaw applies the `web_search` and native Ollama defaults above only while
+`tools.toolSearch` is unset. An explicit `tools.toolSearch` setting takes precedence:
+`true` restores normal deferral, an object applies its mode and selectors, and `false`
+presents admitted tools directly. To keep `web_search` direct with an explicit setting,
+exclude it:
 
 ```json
 {
-  "query": "today's calendar events",
-  "limit": 3
+  "tools": {
+    "toolSearch": {
+      "exclude": [{ "source": "openclaw", "name": "web_search" }]
+    }
+  }
 }
 ```
+
+The optional [usage-ranked tool index](/concepts/experimental-features#usage-ranked-tool-index)
+can prioritize frequently and recently used tools in both directories. It is off by
+default and does not rank search results or change permissions.
+
+## How a turn runs
+
+`dispatch_action` returns the target tool's own content. For an oversized result, the
+model gets the start and end, and a `Full output:` footer names a file with the full text.
+Sandboxed and remote agents get no file path.
+
+Invalid arguments for OpenClaw and MCP tools fail before the tool runs. The error names
+the rejected field and shows the expected input.
+
+## Modes
+
+| Mode        | Behavior                                                                                                                                                                                              |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tools`     | Default when `tools.toolSearch` is unset, `true`, or an object without a mode. The three controls plus the capability directory, MCP tool directory, and direct-only tools.                           |
+| `directory` | The three controls plus a bounded prompt directory. Core file and shell primitives, client tools, direct-only tools, and policy-required delivery tools stay visible. No MCP tool directory is added. |
+
+The [Copilot harness](/plugins/copilot) treats `directory` as `tools`. In `directory` mode,
+client tool names must not collide with OpenClaw, plugin, or MCP tool names.
+
+## Select which tools to defer
+
+Use `include` and `exclude` to defer only part of the authorized inventory. This example
+defers MCP tools but keeps the read tools of the `github` server direct:
+
+```json
+{
+  "tools": {
+    "toolSearch": {
+      "mode": "tools",
+      "include": [{ "source": "mcp" }],
+      "exclude": [{ "source": "mcp", "name": "github__read_*" }]
+    }
+  }
+}
+```
+
+Use the **registered tool name**. Tools from `mcp.servers` register as
+`<safe-server>__<safe-tool>`, such as `github__read_file`. Unsupported characters become
+`-`, names that do not start with a letter get an `mcp-` or `tool-` prefix, and long or
+colliding names are shortened or get a numeric suffix. `openclaw mcp probe --json` previews
+names, but collision suffixes can differ at run time.
+
+Each selector needs `source`, `name`, or both. Empty selectors, blank names, unsupported
+sources, and unknown fields are rejected.
+
+| Field    | Matching                                                                                                                                                                         |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `source` | `openclaw` (core and non-MCP plugins), `mcp` (registered MCP provenance, not inferred from a name prefix), or `client`.                                                          |
+| `name`   | Registered name, trimmed and lowercased, with aliases such as `bash` → `exec`. `*` matches any sequence. No regex or `group:*` expansion. Name-only selectors match all sources. |
+
+Fields in one selector are ANDed; selectors in a list are ORed. Exclusion wins. Omitted
+`include` keeps normal eligibility; `include: []` defers nothing.
+
+Selectors control presentation, **not authorization**: allow/deny, sandbox, provider, and
+session restrictions apply first. Core coding primitives and runtime-required tools keep
+their visibility even if selected.
+
+## Plugin tools that stay loaded
+
+A plugin can mark its most-used tools with `"loading": "always"` in the manifest's
+[`toolMetadata`](/plugins/manifest/capabilities#tool-metadata-reference). They keep full
+schemas in both modes and remain searchable. [Code Mode](/tools/code-mode) honors the hint
+for native plugin tools only.
+
+For a plugin that declares `mcpServers`, use the case-sensitive name the server advertises.
+To keep `notion__search` loaded, add to `openclaw.plugin.json`:
+
+```json
+{
+  "toolMetadata": { "search": { "loading": "always" } }
+}
+```
+
+This applies to the plugin's own servers, not an operator-configured replacement.
+
+Marked tools from all plugins share a 13,000-byte budget. A tool that does not fit stays
+deferred, and the Gateway log names it.
+
+When `tools.toolSearch` sets `include`, plugin hints are ignored. With only `exclude`,
+native plugin tools keep their hints and excluded tools stay loaded as well. Marked tools
+from a plugin's MCP servers stay deferred unless excluded.
+
+## MCP tool directory
+
+In `tools` mode on the default runner, a run's MCP tools are sent with full schemas when they
+need at most 8,192 bytes together. Larger inventories are deferred and listed at the end of
+the deferred-tool prompt section, with the exact catalog ID and a compact input signature:
+
+```text
+- mcp:world:world__calendar_list { from?: string; to?: string }: Calendar events this member organizes or attends, optionally within a date range (YYYY-MM-DD).
+```
+
+The model can call `dispatch_action` with a listed ID directly. Rows without an input
+signature, and rows ending in `[instructions]`, need `tool_describe` first.
+
+MCP names and descriptions are untrusted text that the model reads. OpenClaw labels and shortens
+them but cannot judge what they say. Connect only MCP servers you trust.
+
+The directory is limited to 4,096 bytes (about 1,000 tokens). When it is full, large servers appear as
+a count, such as `- github server: 40 tools, names omitted`.
+
+An MCP server that fails to connect or times out is missing for that turn. OpenClaw tries it again
+later.
+
+## Structured controls
+
+### Search
+
+`tool_search` accepts a `query` and optional `limit`:
+
+```json
+{ "query": "calendar event", "limit": 5 }
+```
+
+Write queries in English. Ranking is lexical over tool names and descriptions (plus parameters
+for first-party tools), so a query in another language usually matches nothing. Exact names
+come first.
+
+Each OpenClaw and MCP hit includes a compact `input` signature, such as
+`{ channel: string; limit?: number /* integer, <= 500, > 0 */ }`. Use `tool_describe` when the
+signature shows `unknown` or `...`.
+
+### Batch search
+
+Pass independent queries together:
 
 ```json
 {
@@ -233,117 +196,85 @@ independent queries:
 }
 ```
 
-Single-query calls continue to return the compact candidate array directly.
-Batch calls return `{ results: [{ query, candidates }] }` in request order. Each
-query uses the same effective catalog, ranking, filtering, and per-query limit
-as an ordinary search; a candidate may appear in more than one result group.
-Descriptions are compacted before output. If the complete batch would exceed
-the 4,000-character response budget, lower-ranked candidates are removed and
-the response includes `truncated: true`. A result group that lost candidates
-also includes `truncated: true`, so an empty truncated group cannot be mistaken
-for a query that had no matches.
-Omitted per-query limits use `searchDefaultLimit`. The effective limits in one
-batch may request at most 50 candidates in total. A batch accepts at most 16
-queries, with at most 512 characters per query and 512 UTF-8 bytes across the
-serialized query list. Invalid batches fail as one request, while a valid query
-with no matches returns an empty `candidates` array.
+The call returns `{ results: [{ query, candidates }] }` in request order.
 
-Directory mode exposes:
+| Rule                    | Value                                                                                     |
+| ----------------------- | ----------------------------------------------------------------------------------------- |
+| Max queries             | 16                                                                                        |
+| Max query length        | 512 characters each; 512 UTF-8 bytes across the serialized list                           |
+| Max total candidates    | 50 across all per-query limits                                                            |
+| Response budget         | 4,000 characters; lower-ranked candidates are dropped and groups marked `truncated: true` |
+| Omitted per-query limit | `searchDefaultLimit`                                                                      |
 
-- `tool_search`
-- `tool_describe`
-- `tool_call`
+If both `query` and `queries` are non-empty, `query` runs first with the top-level `limit`. With a
+blank `query`, omit the top-level `limit` or set it to `null`, which uses the default. Invalid
+batches fail as one request.
 
-It also keeps core file and shell primitives, client-provided tools, direct-only
-tools, and policy-required delivery tools directly visible. Other authorized
-tool schemas stay deferred rather than changing with each user prompt. MCP tools
-cannot impersonate a directly visible core or policy-required delivery tool. If
-the bounded directory omits entries, use `tool_search` to find them and
-`tool_describe` to retrieve their full schemas. If the model requests an exact
-hidden directory tool name directly, OpenClaw resolves it from the authorized
-catalog before normal execution.
-Directory-mode client tool names must not collide with OpenClaw, plugin, or MCP
-tool names because exact deferred dispatch uses those names.
+### Describe
 
-## Runtime boundary
+`tool_describe` accepts a search result `id` and returns full metadata, including the exact input
+schema and MCP server instructions:
 
-The code bridge runs in a short-lived Node subprocess. The subprocess starts
-with Node permission mode enabled, an empty environment, no filesystem or
-network grants, and no child-process or worker grants. OpenClaw enforces a
-parent-process wall-clock timeout and kills the subprocess on timeout, including
-after async continuations.
-
-Outstanding bridged tool calls are canceled when the child settles, including
-fatal exits and final results. Failed exits wait for stderr to drain before
-rendering a bounded diagnostic. The error separately reports bytes discarded
-from the 64 KiB retained tail and bytes omitted from its final text preview.
-
-The runtime exposes only:
-
-- `console.log`, `console.warn`, and `console.error`
-- `openclaw.tools.search`
-- `openclaw.tools.describe`
-- `openclaw.tools.call`
-
-Normal OpenClaw behavior still applies to final calls:
-
-- tool allow and deny policies
-- per-agent and per-sandbox tool restrictions
-- channel/runtime tool policy
-- approval hooks
-- plugin `before_tool_call` hooks
-- session identity, logs, and telemetry
-
-## Config
-
-Enable Tool Search for OpenClaw runs with the default code bridge:
-
-```bash
-openclaw config set tools.toolSearch true
+```json
+{ "id": "mcp:calendar:calendar__create_event" }
 ```
 
-Equivalent JSON:
+Pass `includeRarelyNeededOutputSchema: true` to include `outputSchema`.
 
-```json5
+### Call
+
+`dispatch_action` accepts a tool `id` and its `args`:
+
+```json
 {
-  tools: {
-    toolSearch: true,
-  },
+  "id": "mcp:calendar:calendar__create_event",
+  "args": {
+    "summary": "Planning",
+    "start": "2026-05-09T14:00:00Z"
+  }
 }
 ```
 
-Use the structured fallback tools instead for OpenClaw runs:
+Unknown names, names removed by policy, and names that need an exact ID return not-found errors.
+
+Tool authors can declare an `outputSchema`. See [Code Mode output contracts](/tools/code-mode/output#declared-output-contracts) and
+[Tool plugins](/plugins/tool-plugins#output-contracts).
+
+<a id="on-demand-tools" />
+
+### Deferred tools
+
+With Tool Search or Code Mode active, `computer` and `github_publish` can stay in the catalog.
+`computer` is omitted when the model cannot receive images.
+
+## Execution policy
+
+Final calls follow normal OpenClaw rules: allow and deny policies, per-agent, per-sandbox, and
+channel restrictions, approval hooks, plugin `before_tool_call` hooks, and each tool's own timeout.
+Search never returns tools
+outside the effective policy.
+
+## Config
+
+| Key                                   | Type                       | Default   | Description                                                        |
+| ------------------------------------- | -------------------------- | --------- | ------------------------------------------------------------------ |
+| `tools.toolSearch`                    | boolean or object          | unset     | Unset or `true`: structured `tools` mode. `false`: direct schemas. |
+| `agents.entries.*.tools.toolSearch`   | boolean                    | inherited | Override Tool Search activation for one agent.                     |
+| `tools.toolSearch.mode`               | `"tools"` \| `"directory"` | `"tools"` | Model-facing surface.                                              |
+| `tools.toolSearch.searchDefaultLimit` | integer                    | `8`       | Default results per query. Clamped to 1..`maxSearchLimit`.         |
+| `tools.toolSearch.maxSearchLimit`     | integer                    | `20`      | Maximum results per query. Clamped to 1-50.                        |
+| `tools.toolSearch.include`            | selector array             | unset     | Tools to defer. See [selectors](#select-which-tools-to-defer).     |
+| `tools.toolSearch.exclude`            | selector array             | unset     | Tools to keep direct.                                              |
+
+Local Ollama models, LM Studio, and managed local services use limits of 5 and 10.
+`agents.defaults.experimental.localModelLean: false` restores optional tools but does not turn off
+Tool Search.
 
 ```json5
 {
   tools: {
     toolSearch: {
       mode: "tools",
-    },
-  },
-}
-```
-
-Use the compact directory surface instead for OpenClaw runs:
-
-```json5
-{
-  tools: {
-    toolSearch: {
-      mode: "directory",
-    },
-  },
-}
-```
-
-Tune code-mode timeout and search result limits (values shown are the defaults):
-
-```json5
-{
-  tools: {
-    toolSearch: {
-      mode: "code",
-      codeTimeoutMs: 10000,
       searchDefaultLimit: 8,
       maxSearchLimit: 20,
     },
@@ -351,81 +282,15 @@ Tune code-mode timeout and search result limits (values shown are the defaults):
 }
 ```
 
-The runtime clamps `codeTimeoutMs` to 1000-60000, `maxSearchLimit` to 1-50, and
-`searchDefaultLimit` to 1..`maxSearchLimit`.
+## Upgrading
 
-Disable it:
+The dispatcher is named `dispatch_action`; update custom instructions to use it with the same `id` and
+`args`. Tool-policy entries and plugin hook matchers for `tool_call` still govern it.
 
-```json5
-{
-  tools: {
-    toolSearch: false,
-  },
-}
-```
-
-## Prompt and telemetry
-
-Code mode attaches a `telemetry` object to every `tool_search_code` result:
-
-- `catalogSize`: number of catalog entries the runtime resolved
-- `sources`: catalog entry counts split into `openclaw`, `mcp`, and `client`
-- `counterScope`: opaque identifier for the counter lifetime; it stays stable
-  when tools are appended or prompt policy narrows the catalog, and changes
-  when the catalog is replaced or restored
-- `searchCount`, `describeCount`, `callCount`: running totals for the catalog
-  session, carried across calls rather than reset per call
-
-`tools` and `directory` mode emit no telemetry object; their `tool_search`,
-`tool_describe`, and `tool_call` results carry only the catalog data for that
-operation. OpenClaw does not record serialized tool or prompt byte counts. The
-[E2E scenario](#e2e-validation) measures provider payload bytes separately from
-the mock provider lane, not from the runtime.
-
-Regardless of mode, completed target calls persist as bounded, redacted display
-activity in session history without adding synthetic model turns to replay.
-Search, describe, and call results carry each tool's `id` and `source`.
-Session logs therefore still answer:
-
-- how many tool schemas the model saw up front
-- how many search and describe operations it performed
-- which final tool was called
-- whether the result came from OpenClaw, MCP, or a client tool
-
-## E2E validation
-
-The QA Lab gateway scenario proves all three paths with the OpenClaw runtime:
-
-```bash
-pnpm openclaw qa suite --provider-mode mock-openai --scenario tool-search-gateway-e2e
-```
-
-It creates a temporary fake plugin with a large tool catalog, starts the mock
-OpenAI provider, then runs the Gateway in direct, code-mode Tool Search, and
-structured Tool Search modes. It compares provider request payloads for direct
-and code mode, then verifies session logs and tool flow across all three lanes.
-
-The regression proves:
-
-1. Direct mode can call the fake plugin tool.
-2. Tool Search can call the same fake plugin tool.
-3. Direct mode exposes the fake plugin tool schemas directly to the provider.
-4. Tool Search exposes only the compact bridge plus any direct-only tools.
-5. The Tool Search request payload is smaller for the large fake catalog.
-6. Session logs show the expected tool-call counts and bridged call telemetry.
-7. Structured mode resolves two queries with one `tool_search` call before the
-   selected plugin tool runs through `tool_call`.
-
-## Failure behavior
-
-Tool Search should fail closed:
-
-- if a tool is not in the effective policy, search should not return it
-- if a selected tool becomes unavailable, `tool_call` should fail
-- if policy or approval blocks execution, the call result should report that
-  block instead of bypassing it
-- if the code bridge cannot create an isolated runtime, use `mode: "tools"` or
-  disable Tool Search for that deployment
+Tool Search code mode (`tool_search_code`) is retired. Run `openclaw doctor --fix` to migrate
+`tools.toolSearch.mode: "code"` to `"tools"` and remove `codeTimeoutMs`. `openclaw update` normally runs
+it; a Gateway started on an unmigrated config exits and names the key and this command. Use
+[Code Mode](/tools/code-mode) for JavaScript orchestration.
 
 ## Related
 

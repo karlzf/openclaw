@@ -1,103 +1,93 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DraftTitlePreparation } from "./draft-title.ts";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createDeferred } from "../../../../test/helpers/promise.ts";
+import { createDraftTitleFixture } from "./draft-title.test-support.ts";
 
 beforeEach(() => vi.useFakeTimers());
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  sessionStorage.clear();
+  localStorage.clear();
+});
 
-function fixture() {
-  const request = vi.fn().mockResolvedValue({ title: "Repair sidebar naming" });
-  const input = { client: { request }, agentId: "main", message: "repair the sidebar naming" };
-  return { request, input, titles: new DraftTitlePreparation(vi.fn()) };
+function fixture(pending = false) {
+  const result = createDeferred<{ title: string }>();
+  const prepare = vi.fn().mockResolvedValue({ title: "Prepared" });
+  if (pending) {
+    prepare.mockImplementationOnce(() => result.promise);
+  }
+  const draft = createDraftTitleFixture(prepare);
+  const edit = (message = "repair the sidebar naming") => {
+    draft.flow.setMessage(message);
+    draft.synchronizeTitles();
+  };
+  return { ...draft, prepare, edit, finish: result.resolve };
 }
 
-describe("creation draft title preparation", () => {
-  it("coalesces idle edits and reuses unchanged text without polling", async () => {
-    const { request, input, titles } = fixture();
-    titles.sync(input);
+it.each(["edits", "composition"])("debounces %s without polling", async (change) => {
+  const { edit, prepare, titles } = fixture();
+  edit();
+  await vi.advanceTimersByTimeAsync(900);
+  if (change === "edits") {
+    edit("repair sidebar naming and previews");
     await vi.advanceTimersByTimeAsync(900);
-    const edited = { ...input, message: "repair sidebar naming and previews" };
-    titles.sync(edited);
-    await vi.advanceTimersByTimeAsync(900);
-    expect(request).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(100);
-    expect(titles.titleFor(edited)).toBe("Repair sidebar naming");
-    expect(titles.titleFor(input)).toBeUndefined();
-    titles.sync({ ...edited, message: ` ${edited.message} ` });
+    edit(" repair sidebar naming and previews ");
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(request).toHaveBeenCalledOnce();
-  });
-
-  it("serializes edits behind an active request and discards the stale result", async () => {
-    const { request, input, titles } = fixture();
-    let finish!: (value: { title: string }) => void;
-    request.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
-    );
-    titles.sync(input);
-    await vi.advanceTimersByTimeAsync(1_000);
-    const edited = { ...input, message: "change the topic to reconnect recovery" };
-    titles.sync(edited);
+  } else {
+    titles.setComposing(true);
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(request).toHaveBeenCalledOnce();
-    finish({ title: "Old draft" });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(titles.titleFor(edited)).toBe("Repair sidebar naming");
-  });
-
-  it("retires pending results when the draft owner closes", async () => {
-    const { request, input, titles } = fixture();
-    let finish!: (value: { title: string }) => void;
-    request.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
-    );
-    titles.sync(input);
+    expect(prepare).not.toHaveBeenCalled();
+    titles.setComposing(false);
     await vi.advanceTimersByTimeAsync(1_000);
-    titles.sync(null);
-    finish({ title: "Must not apply" });
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(titles.titleFor(input)).toBeUndefined();
-    expect(request).toHaveBeenCalledOnce();
-  });
+  }
+  expect(prepare).toHaveBeenCalledOnce();
+  expect(titles.takePreparedTitle()).toBe("Prepared");
+});
 
-  it("does not retry failures until the draft changes", async () => {
-    const { request, input, titles } = fixture();
-    request.mockRejectedValueOnce(new Error("provider unavailable"));
-    titles.sync(input);
-    await vi.advanceTimersByTimeAsync(1_000);
-    titles.sync(input);
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(request).toHaveBeenCalledOnce();
-    expect(titles.titleFor(input)).toBeUndefined();
-  });
+it.each(["edited", "disposed"])("discards a pending title when %s", async (change) => {
+  const { edit, prepare, titles, disposeTitles, finish } = fixture(true);
+  edit();
+  await vi.advanceTimersByTimeAsync(1_000);
+  if (change === "disposed") {
+    disposeTitles();
+  } else {
+    edit("change the topic to reconnect recovery");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(prepare).toHaveBeenCalledOnce();
+  }
+  finish({ title: "Old draft" });
+  await vi.advanceTimersByTimeAsync(change === "disposed" ? 5_000 : 0);
+  expect(prepare).toHaveBeenCalledTimes(change === "disposed" ? 1 : 2);
+  expect(titles.takePreparedTitle()).toBe(change === "disposed" ? undefined : "Prepared");
+});
 
-  it("bounds source text without splitting Unicode and keeps model selection scoped", async () => {
-    const { request, input, titles } = fixture();
-    titles.sync({ ...input, message: "a".repeat(999) + "🦞more", model: "test/utility" });
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(request).toHaveBeenCalledWith(
+it("does not retry failures until the draft changes", async () => {
+  const { edit, prepare, titles, synchronizeTitles } = fixture();
+  prepare.mockRejectedValueOnce(new Error("provider unavailable"));
+  edit();
+  await vi.advanceTimersByTimeAsync(1_000);
+  synchronizeTitles();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(prepare).toHaveBeenCalledOnce();
+  expect(titles.takePreparedTitle()).toBeUndefined();
+});
+
+it.each([
+  ["Plan the release", false],
+  ["Plan the next release", true],
+  [`[Please review the release notes](https://example.test/${"x".repeat(1_100)})`, false],
+  [`https://example.test/${"x".repeat(1_100)} review this`, true],
+] as const)("classifies the full draft before capping %s", async (message, infer) => {
+  const { edit, prepare, titles } = fixture();
+  edit(message);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(prepare).toHaveBeenCalledTimes(infer ? 1 : 0);
+  if (infer) {
+    expect(prepare).toHaveBeenCalledWith(
       "sessions.title.prepare",
-      {
-        agentId: "main",
-        message: "a".repeat(999),
-        model: "test/utility",
-      },
-      { timeoutMs: 20_000 },
+      expect.objectContaining({ message: message.slice(0, 1_000) }),
     );
-    expect(titles.titleFor({ ...input, agentId: "other" })).toBeUndefined();
-    expect(titles.titleFor({ ...input, client: { request: vi.fn() } })).toBeUndefined();
-  });
-
-  it.each(["", "short", "/help command"])("skips ineligible source %j", async (message) => {
-    const { request, input, titles } = fixture();
-    titles.sync({ ...input, message });
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(request).not.toHaveBeenCalled();
-  });
+  }
+  expect(titles.takePreparedTitle()).toBe(infer ? "Prepared" : undefined);
 });

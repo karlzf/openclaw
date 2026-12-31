@@ -1,373 +1,274 @@
 ---
-summary: "What survives a gateway restart or crash: interrupted agent turns resume automatically, subagents and background tasks recover, queued deliveries drain"
+doc-schema-version: 1
+summary: "What happens to agent work when the Gateway stops, restarts, crashes, or fails to update"
 read_when:
-  - You want to know whether restarting the gateway loses in-progress agent work
-  - An agent run was interrupted by a restart, crash, or config reload
-  - You are debugging automatic session recovery after the gateway comes back up
+  - You want to know what happens to agent work when the Gateway restarts
+  - A restart interrupted an agent, sub-agent, or background process
+  - You are checking shutdown or post-update behavior
 title: "Restart recovery"
 ---
 
-Restarting the gateway does not lose agent state. Conversations, transcripts,
-scheduled jobs, background task records, and queued outbound messages all live
-on disk, and work that was interrupted mid-turn is detected and resumed
-automatically after the gateway comes back up. Recovery is always on and
-normally needs no manual intervention. Exhausted infrastructure retries, or a
-missing durable message-action authority claim, may quarantine one session
-until you inspect or replace it.
+When the Gateway stops or restarts, it interrupts running agents. At the next start, each
+interrupted conversation gets one message that asks the agent to check the current state and
+continue. The agent does not replay its earlier steps, but it can repeat an action that had
+already finished. Check important external actions after a restart.
 
-This page describes what survives a restart, how interrupted work is detected,
-and what the automatic resume looks like.
+Resumed work runs as the person who started it, with their current access. If that person's
+sign-in is gone or was not saved, the conversation shows a refusal. Send a new message to
+continue.
+
+If the Gateway cannot check that access yet, for example while OpenClaw ID is still connecting,
+the interrupted work stays saved and continues when the check succeeds. Until then, new messages
+from the app return an "unavailable" error; send them again later, or use Stop in the app to end
+the interrupted work. Stop does not cancel messages that were queued before the restart. They
+still run afterwards, in order. Messages from connected channels, including `/stop`, wait until
+the check succeeds.
 
 ## What survives a restart
 
-| State                          | Storage                                     | Behavior across restart                                                     |
-| ------------------------------ | ------------------------------------------- | --------------------------------------------------------------------------- |
-| Conversation history           | Per-agent SQLite database                   | Untouched; sessions continue from the stored transcript                     |
-| Accepted Control UI follow-ups | Per-agent SQLite pending inputs             | Unconsumed inputs remain visible as interrupted and require explicit resend |
-| Interrupted main-session turn  | Per-agent SQLite session row and transcript | Automatically resumed or reconciled a few seconds after startup             |
-| Subagent runs                  | SQLite (shared state database)              | Registry restored on boot; interrupted runs resumed                         |
-| Background tasks               | SQLite (shared state database)              | Reconciled on boot; orphaned runs recovered or marked lost                  |
-| Queued outbound deliveries     | SQLite delivery queue                       | Drained after restart; undelivered replies are retried                      |
-| Scheduled (cron) jobs          | SQLite cron store                           | Schedules persist; the scheduler re-arms on boot                            |
-| Restart continuation           | SQLite restart sentinel                     | One-shot follow-up dispatched to the session that asked for the restart     |
-| Gateway terminal PTYs          | Process memory                              | End with the old process; terminal sessions are not recovered               |
+| Work                                              | After the restart                                                                                                          |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Conversations and history                         | Kept                                                                                                                       |
+| A running conversation, after a restart or crash  | Continues once                                                                                                             |
+| Messages waiting in the queue                     | Run in order, after the interrupted work continues                                                                         |
+| A running sub-agent                               | Continues, then reports to its parent once                                                                                 |
+| A sub-agent still waiting for a free slot         | Starts with its task after a graceful restart, then reports to its parent once                                             |
+| A sub-agent that cannot continue                  | Stops, and its parent is told that it was interrupted                                                                      |
+| A conversation waiting for a sub-agent or command | Keeps waiting if that work can still finish. Otherwise the agent is asked to continue.                                     |
+| Background commands                               | End. The conversation gets a notice. See [lost background commands](/gateway/background-process#lost-background-commands). |
+| Replies that were ready to send                   | Stay in the delivery queue                                                                                                 |
+| Scheduled jobs                                    | Follow their own schedule and catch-up rules                                                                               |
+| ACP and external harness sessions                 | Follow the harness's own restart rules                                                                                     |
+| Update results                                    | Shown in the conversation that started the update                                                                          |
+| Operator terminals                                | End                                                                                                                        |
 
-Accepted input that has not reached the transcript does not automatically run
-after restart. Its saved text survives, but its old queue and execution authority
-do not. This is separate from recovery of a turn already admitted to the transcript.
+### Crash recovery
 
-Pending delivery rows drain or retry after restart. When a delivery exhausts its
-retry budget, recovery reclaims expired producer custody; an active producer
-keeps ownership. Failed deliveries cannot send again, but retain the information
-needed to settle their owning session or conversation. If that update fails or
-the gateway crashes, recovery resumes the update without resending the message.
-After settlement, failed rows discard their payload; only reusable or
-crash-ambiguous owners keep a minimal bounded or permanent receipt that prevents
-duplicate delivery. Delivery uncertainty notices retain their acknowledgment,
-so a repeated settlement cannot notify the same intent again.
+After a crash or `SIGKILL`, the Gateway continues work it had accepted but not finished.
+Files and external systems may already have changed, so the agent checks them first.
 
-Finish pending settlements before downgrading. Older builds may discard their
-metadata during database repair or drop acknowledged notices while rewriting
-session records, even when the schema version is unchanged.
-See [Database schemas](/reference/database-schemas) for downgrade precautions.
+Three unclean starts within five minutes trip the crash-loop protection. While it is active,
+interrupted conversations get a notice instead of continuing. Work interrupted by a normal
+stop still continues.
 
-## Graceful restarts drain first
+### Startup order and logging
 
-Startup migration warnings do not prevent the Gateway from starting. It logs the
-warnings once and starts degraded; `openclaw status` and `openclaw doctor` show the
-running Gateway's warning report. Read-only operators receive the repair hint;
-warning details are restricted to administrators and startup logs.
-Run `openclaw doctor --fix` against the same
-state/config, then restart the Gateway. Unfinished migrations remain pending for
-a later startup. Errors that leave required state unsafe to read still stop startup.
+The Gateway can be ready before all conversations have resumed. New messages to a resuming
+conversation wait their turn.
 
-A requested restart (`openclaw gateway restart`, a config change that requires
-a restart, or a gateway update) does not kill in-flight work immediately. The
-gateway stops accepting new work, then waits for active agent turns and
-background tasks to finish, up to a drain budget (5 minutes by default). Most
-restarts therefore interrupt nothing at all.
+Look for `restart-resume` in the logs. Each entry says whether a session was resumed, skipped
+with a reason, or parked because it is still waiting. `waiting-for-access` means the person's
+access cannot be checked yet. "Resumed" means the agent was asked to
+continue, not that it finished. `resume deferred: agent database unavailable` names an agent
+whose database could not be opened; other agents are not affected.
 
-Replies to pending node commands remain accepted during the drain, including
-worker cleanup started by shutdown. Each reply must still match its live
-invocation, node connection, pairing generation, and owning lifecycle. This
-lets cleanup finish without waiting for a command timeout; it does not reopen
-admission for new requests.
+### Resume scope
 
-Only work that cannot finish inside the drain budget (or any run interrupted
-by a forced restart or a crash) is aborted — and before that happens, each
-affected session is marked for recovery.
+To stop work from resuming across a boundary, such as a new deployment, set
+`OPENCLAW_GATEWAY_RESTART_RESUME_SCOPE` to a different token for each deployment. The Gateway
+resumes only work that started under the same token. Other work ends and is logged as
+`scope-changed`, and people with queued messages see that the Gateway restarted before their
+message ran. Work from before you first set a token also ends.
+
+### Upgrade from legacy recovery
+
+- **From a version with legacy main-session recovery:** a conversation continues only if it was interrupted within the last six hours. Otherwise send a new message.
+- **From 2026.10.9 or earlier:** startup and `openclaw doctor --fix` repair sessions left by the old recovery system. They back up the database first. Replies that were waiting to be sent are not sent again; their text stays in the backup. If Doctor names a session it cannot match, compare it with the transcript before you repair it.
+- **With a `restart-sentinel.json` file from an old version:** run `openclaw doctor --fix`. Doctor archives the file.
+
+## Automatic resume
+
+- The resume message is in the agent's transcript but hidden in the Control UI chat. The answer appears as a new turn.
+- If a conversation was running and also had a background command, the agent can reply twice.
+- Pending approvals and browser connections are not restored.
+- Stop, archive, and reset work as usual during a resumed turn.
+- If a session cannot resume, it shows a notice. Fix the reported error, then send a new message. Archived and deleted sessions are skipped.
+- Queued messages that cannot run end with `restart-unrecoverable` (sign-in not saved) or `revoked` (access removed).
+- A restart can drop a message one chat sent another with `sessions_send` that was still waiting to run, even after the sender was told `accepted`. The agent that sent it gets one note naming the chat the message was for. It reads the note on its next turn and can send the message again if it is still needed. The note is not shown in the chat and does not start a turn. This includes an unread steer withdrawn during a clean restart in the built-in runtime, but not messages already read. If a restart leaves delivery uncertain, the sending agent gets a note to [check with the recipient before resending](/concepts/session-tool#read-the-result). A hard crash can leave no note. If the sending chat was reset or no longer exists, only the Gateway log records the outcome.
+
+### Subagents
+
+A resumed parent can read its sub-agents' transcripts and results, send new instructions, or
+start replacements. See [Sub-agent operations](/tools/subagents/operations).
+
+If the person who started a sub-agent lost access, its result is not delivered, and the chat
+shows: "OpenClaw did not deliver a background task's result. The access of the person who
+started it has ended. Ask them or a Gateway admin to restore that access, then start the task
+again." Results older than seven days are dropped without a notice.
+
+### Agent-requested restarts
+
+When an agent restarts or updates the Gateway, the outcome is posted in its conversation. The
+agent continues only if it was still running when the Gateway stopped. See
+[Update reports](/cli/update#run-history-and-reports).
+
+## What is not resumed
+
+- Work that was not accepted before a crash
+- Idle or finished sessions
+- Archived or deleted sessions
+- Sessions whose requester no longer has access
+- Scheduled runs and external harness work, which follow their own rules
+- Terminals and background processes
+- Live `sessions_send` exchanges between agents: a sender waiting for an answer stops waiting
+- `sessions_send` messages between chats that were still waiting to run. The sending agent is told, as described in [Automatic resume](#automatic-resume).
+
+The conversation stays available. Send a new message to continue, and check anything the
+agent may already have done.
+
+## Unexpected exits
+
+If the last run did not end cleanly, the next start logs
+`previous Gateway run ended unexpectedly`. The last ten crash records appear in
+`openclaw gateway status`, `health`, `status`, the Control UI Debug page, and `/readyz` for
+local or signed-in callers. Doctor shows a **Fix now** warning after any crash in the last
+24 hours, or three in the last seven days.
+
+Where possible, the record includes the exit reason from systemd or launchd. Otherwise it says
+`cause unknown`. If the Gateway may not read the systemd journal, the warning gives the
+invocation ID so you can look it up.
+
+systemd and launchd restart the Gateway. A foreground `openclaw gateway` does not restart
+itself. If crashes repeat, see
+[Gateway service and process troubleshooting](/gateway/troubleshooting/gateway-service-and-process#unexpected-gateway-exits).
+
+## A wedged main thread
+
+If the Gateway makes no progress for five minutes, it kills itself so that the service manager
+can restart it. You cannot change this limit. The service's stderr log contains
+`main-thread stall recovery:` with the process ID and time, and often earlier
+`main-thread stall in progress:` lines that show what was running. These lines are in the
+systemd journal, the launchd stderr log, or the macOS app's Gateway log, and may be missing
+from `openclaw logs`.
+
+This is off while a debugger is attached.
+
+<a id="graceful-restarts-drain-first" />
+
+## Graceful shutdown
+
+On a stop or restart, the Gateway refuses new requests and aborts running agents. It does not
+wait for a long reply, tool call, or background process to finish. Agents get about two
+seconds to send what they have, and the transcript is saved. Clients get a retryable error
+and reconnect.
+
+[`gateway.suspend.*`](/gateway/protocol/rpc-system-and-channels#system-and-identity) is
+different: you can undo it, and it does not abort running sessions.
+
+### Shutdown logs and exit status
+
+| Result                                 | Meaning                                                    |
+| -------------------------------------- | ---------------------------------------------------------- |
+| Status `0`, or `SIGTERM` after cleanup | Clean stop                                                 |
+| Non-zero status, or `SIGUSR2`          | Cleanup failed. Check the shutdown errors in the log.      |
+| `SIGKILL`                              | Shutdown hung. stderr names the steps that did not finish. |
+
+`state custody release is waiting for restart.close.persistence` means the Gateway is still
+saving state. Let it finish.
+
+<a id="maintenance-custody-observations" />
+
+Gateway `status` shows running work under `activeWork` and unfinished state writes, such as
+migrations and backups, under `writeCustody`.
+
+### Systemd stop deadlines
+
+OpenClaw's units set `TimeoutStopSec=330` and `KillMode=mixed`. The Gateway fits its cleanup
+into the time limit of the running unit. `openclaw doctor --fix` and updates refresh the
+generated unit, but not your own drop-ins. Check the result:
+
+```bash
+systemctl --user cat openclaw-gateway.service
+systemctl --user show openclaw-gateway.service -p TimeoutStopUSec
+```
+
+Omit `--user` for a system service. See [Linux services](/platforms/linux).
+
+### Launchd stop deadlines
+
+OpenClaw's LaunchAgents set `ExitTimeOut=330`. The loaded job sets the limit, not the plist on
+disk. Editing the plist or running `launchctl kickstart -k` does not reload it; reinstall the
+service instead. Check the loaded value with `launchctl print`. Doctor updates the old
+20-second default but keeps a value you changed. See [macOS Gateway](/platforms/macos).
 
 ## Host sleep and process freezes
 
-When a gateway host wakes from sleep, a virtual machine resumes, or the process
-continues after a long pause, the gateway detects the freeze within about 30
-seconds. It restarts channel connections once tracked Gateway work is idle, then
-refreshes cached health and presence. The health and presence refresh still runs
-when a busy gateway defers only the channel restart. This keeps stale sockets from
-waiting for their normal expiry without interrupting an active reply or agent
-startup when a busy event loop caused the timer gap.
-
-The macOS app and Linux companion cooperate with a local gateway by preparing a
-short suspension lease before the host sleeps and resuming it after wake. Remote
-gateways are not suspended when the app host sleeps. A deliberate suspension
-through `gateway.suspend.*` keeps recovery deferred until the controller resumes
-the gateway.
+After the host wakes up, the Gateway notices within about 30 seconds and reconnects its
+channels once no work is running. The macOS app and the Linux companion pause a local Gateway
+before sleep and resume it afterwards. They do not pause remote Gateways.
 
 ## Recovery after a failed update
 
-After a failed interactive update or repair, OpenClaw finishes cleanup and any
-service recovery, then opens [`openclaw triage`](/cli/triage). Triage immediately
-starts the first directly launchable coding agent in this order: Claude Code,
-Codex, OpenCode, then Pi. It passes the captured failure before fresh Doctor
-checks or archive collection and asks the agent to diagnose, repair, and verify
-the installation. The agent receives the captured installation paths and keeps
-its normal authentication, sandbox, and approval settings.
+After a failed interactive update, OpenClaw opens [`openclaw triage`](/cli/triage). It starts
+the first coding agent it finds (Claude Code, Codex, OpenCode, then Pi), passes it the error,
+and asks it to repair the installation. The agent keeps its normal approval settings.
 
-For a failed Control UI or unattended update, use the installation-specific
-command printed on the Gateway host, or run triage there with the same OpenClaw
-profile and state/config paths. Use `--agent` to select a particular coding agent:
+After a failed update from the Control UI or an unattended update, run triage on the Gateway
+host with the same profile and paths:
 
 ```bash
 openclaw triage
 openclaw triage --agent codex
 ```
 
-JSON, `--yes`, and non-interactive update invocations collect diagnostics without
-starting a coding agent. `openclaw triage --non-interactive` also prepares
-diagnostics without launching an agent; `--update-result <path>` includes an
-updater's saved failure artifact. Printed handoff commands preserve installation
-selectors and use PowerShell on Windows or POSIX shells on macOS, Linux, and WSL.
+`--non-interactive` collects diagnostics without starting an agent, as do updates with
+`--json` or `--yes`. `--update-result <path>` adds a saved update failure.
 
-Git updates may restore and verify the original source and runtime before Doctor
-starts. Once candidate Doctor starts, subsequent failures retain that candidate
-and explicitly refuse recovery: code rollback cannot reverse state migrations.
-Package-manager and lifecycle commands can change state even while npm stages
-the candidate. After those commands start, restoring the original package and
-launchers does not authorize restarting them against possibly changed state.
-Only a fully verified candidate, including the required nonblocking Doctor
-result, can authorize activation. Failures before hooks can run, such as staging
-directory preparation errors, can still recover a verified original runtime.
+<Warning>
+Do not install an older version after a newer one has migrated your configuration or databases. See [Updating and recovery](/install/updating).
+</Warning>
 
-An update failure does not by itself authorize a Gateway restart. The updater
-must explicitly verify that the installation is safe to activate. A blocking
-Doctor result leaves the Gateway stopped, including when a detached managed
-update helper is still running. Re-enabling Windows task autostart cannot
-bypass that decision.
+### Validation and activation
 
-A cancellation before package mutation can restore the original service under
-its existing handoff ownership. Recovery succeeds only after the Gateway passes
-the normal restart health checks and reports the verified installation version
-and, for Git recovery, the exact restored build ID. A matching package version
-alone cannot distinguish two Git builds. A service
-manager accepting a start request, or reporting a live PID, is insufficient.
-Once the detached helper launches the updater, a missing, malformed, oversized,
-or interrupted direct result leaves activation to the operator. This is stricter
-than older helpers that restarted after an unclassified failure. Installing a new
-target does not change an already-running historical helper; these checks apply
-to the helper version that started the update.
+The new version is tested against a copy of your configuration and data while the old Gateway
+keeps running. If a test fails, the new version is discarded. OpenClaw can first try an
+[unattended repair](/install/updating#unattended-repair-on-your-own-inference).
 
-A skipped update, such as a Git checkout with no upstream, can still require
-restoring the service parked by its detached helper. The helper uses the child's
-verified recovery decision and preserves the skip reason. A zero exit is retained
-only if recovery succeeds or the child already verified it; failed foreground
-recovery is terminal and is not retried.
+After the switch, the updater checks the service, version, plugins, channels, and `/readyz`.
+Each step may take up to `--timeout` (1800 seconds by default). Results are in the
+[update run report](/cli/update#run-history-and-reports).
 
-A failed update still exits nonzero when service recovery or the repair agent
-succeeds. Error and skip notifications are attempted before recovery; the helper
-does not recreate them after the recovering Gateway consumes them. Check the
-final CLI result and the handoff log for the recovery outcome.
+### Rollback
 
-Repair the failed Doctor or installation check before restarting. Triage can
-inspect `openclaw gateway status --deep` and the update diagnostics. Avoid blindly installing
-older code after a newer release has migrated configuration or databases; see
-[Updating and recovery](/install/updating). Restart sentinels report the outcome;
-copying one does not grant permission to restart a service.
+If those checks fail, the updater restores the previous version, and the run ends as
+`rolled-back`. It can do this only when your configuration and database schema did not change.
+Otherwise the new version stays and the updater tries to repair it:
 
-## How interrupted work is detected
+| Reason                       | Meaning                                     |
+| ---------------------------- | ------------------------------------------- |
+| `state-migrated-no-rollback` | Configuration or data was already migrated. |
+| `rollback-state-unverified`  | The database schema could not be compared.  |
 
-Three complementary mechanisms mark sessions whose turn did not finish:
+A failed update exits non-zero even if the Gateway recovers later. Exit code `79` means the
+previous version could not be safely restored, so the Gateway stays stopped. Repair the
+installation before you start it. See
+[Automatic rollback](/install/updating#automatic-schema-neutral-rollback).
 
-- **At turn admission:** for an ordinary text turn on an existing main session,
-  the gateway appends the user message, marks the session running, and records
-  its recovery delivery claim in one SQLite transaction before model or
-  `before_agent_reply` hook execution. Control UI does this before returning the
-  `started` acknowledgement; channel dispatch does it when the prepared turn
-  adopts the agent run.
-  Commands, attachments, per-turn overrides, pending deliveries, prior abort
-  hints, plugin-owned sessions, and turns with execution hooks keep their
-  specialized admission paths.
-  If a `before_agent_reply` hook is installed, admission records enough phase
-  state to distinguish a completed silent result from an ambiguous side-effect
-  window. Recovery dispatches an ordinary user-triggered agent turn, so the
-  currently loaded `before_agent_reply` hooks run under their normal trigger
-  rules. Ambiguous prior hook outcomes resume with restart-safe tools rather
-  than replaying unrestricted side effects.
-- **At shutdown:** during the restart drain, every session with an active run
-  is stamped with a recovery marker in the session store before the run is
-  aborted.
-- **At startup:** the gateway scans session stores for sessions that still
-  claim to be running but have no live owner in the new process. This catches
-  hard crashes and kills where no shutdown code ran. Stale transcript lock
-  files are cleaned up at the same time.
+### Platform notes
 
-## Automatic resume
-
-A few seconds after startup, the gateway re-dispatches each marked session
-with a synthetic system message telling the agent its previous turn was
-interrupted by a restart and to continue from the existing transcript. If a
-final reply had already been produced but not delivered, its text is included
-so the agent can deliver it instead of redoing the work.
-
-Startup reconciliation retries transient failures up to three times with
-exponential backoff. Separately, each interrupted main-session cycle has a
-durable budget of three charged automatic dispatch attempts, retained across
-gateway restarts. OpenClaw charges an attempt before dispatch, refunds it when
-the gateway explicitly rejects the request before acceptance, and retains the
-charge when a post-dispatch result is uncertain to avoid replaying work.
-Foreground work that already owns the session keeps automatic recovery out
-until that work settles.
-
-After the durable budget is exhausted, the session is tombstoned instead of
-looping forever. Inspect the failed session and use `/new` or `/reset` to start a
-replacement. `openclaw doctor --fix` can repair a stale aborted flag that
-conflicts with a tombstone, but it does not re-enable that recovery cycle.
-
-Every retry reuses one durable dispatch identifier, so an ambiguous connection
-failure cannot start the same recovery twice. Completed Control UI turns also
-retain bounded durable idempotency tombstones, allowing a reconnecting outbox
-to retire them without re-executing the request.
-
-Message-tool-only replies use a second durable correlation. Before a terminal
-same-conversation send reaches the channel, the gateway records an unresolved
-delivery intent on the exact session and source turn. A confirmed provider
-success resolves it to a durable delivered receipt; a confirmed failure clears
-it. Recovery completes a delivered receipt without rerunning tools. If a crash
-leaves the provider outcome unknown, recovery resumes with restart-safe tools
-so the model can inspect and report the ambiguity without replaying the
-external effect.
-
-The delivered reply is also mirrored into the transcript with its source
-message ID. Terminal mirrors use a distinct receipt key, so a progress send with
-the same provider idempotency key cannot mask the terminal marker. Progress
-sends and receipts from older turns cannot complete the current turn. Only
-durable channel-ingress claims can restore message-action authority. A resumed
-run keeps the original source-delivery mode and source correlation, including
-requester identity and any same-channel/thread restriction, so the same receipt
-remains authoritative even if another restart happens during recovery. A
-message-tool-only turn without reconstructable channel authority is tombstoned
-because OpenClaw cannot safely mint message-action authority without the
-original channel-ingress claim. The terminal notice directs the user to start a
-replacement with `/new` or `/reset`.
-
-Before resuming, the gateway classifies the transcript tail to choose the tool
-restriction for the continuation. An aborted turn is the interruption itself,
-so it resumes on a best-effort basis whatever abort detail the provider or worker recorded with it:
-partial streamed text stays in the transcript and the continuation picks up from
-the message beneath it, while a tool call left dangling is dropped from the next
-provider payload and restricted to restart-safe tools unless it is audited
-replay-safe. Provider failures, completed assistant tails, empty transcripts,
-and stale pending approvals also continue from the existing transcript. States
-with ambiguous side effects use restart-safe tools; otherwise the model decides
-what completed and what remains and can report any uncertainty to the user.
-
-OpenClaw can also reconstruct interrupted read-only [Code Mode](/tools/code-mode)
-work. Code Mode marks these runs as restart-safe and rejects side-effecting
-catalog or namespace tool calls before they execute. If a restart lands on
-the `wait` control, the new gateway reconstructs the turn from its transcript
-and forces the reconstructed execution to remain restart-safe even if the
-model omits or clears that flag. The host filters the entire reconstructed
-turn to audited read-only core tools and explicitly replay-safe plugin tools,
-including when Code Mode is disabled after the restart. A non-replay-safe or
-unmatched Code Mode checkpoint still resumes for model reconciliation, but
-without Code Mode controls and with the restart-safe tool restriction.
-
-### Subagents
-
-Subagent runs are persisted in the shared SQLite state database, so the
-subagent registry survives the process. On boot the registry is restored and
-interrupted subagent sessions are resumed with their original task context.
-Two safety valves apply:
-
-- Runs interrupted more than 2 hours ago are finalized instead of resumed, so
-  a gateway that was down overnight does not resurrect stale work.
-- A session that repeatedly fails to recover is tombstoned as wedged so
-  recovery cannot loop forever.
-
-### Background tasks
-
-The [background task registry](/automation/tasks) is SQLite-backed and
-reconciled on boot and on a periodic interval: durable outcomes recorded by
-finished runs are recovered, and runs whose owning process disappeared are
-marked lost after a grace period instead of hanging forever.
-
-### Agent-requested restarts
-
-When the agent itself triggers a restart (applying a config change, updating
-the gateway, or an explicit restart request), a restart sentinel is written to
-SQLite before the process exits. After boot the gateway posts the outcome back
-to the originating chat and dispatches a one-shot continuation turn so the
-agent picks up exactly where it left off, on the same channel and thread.
-
-The sentinel's typed SQLite columns are authoritative for restart handling;
-its `payload_json` value is a replay/debug shadow only. Runtime reads, writes,
-and clears SQLite state without a file fallback. During the storage cutover, a
-bounded state migration runs at startup and through Doctor to preserve a
-validated `restart-sentinel.json` left by the older process after an update.
-The migration verifies the typed row and removes the source file before normal
-restart handling continues.
+- **Windows:** the Scheduled Task stays off until the update is verified. If it is still off, check the update report for task errors.
+- **macOS:** an interrupted update can leave the LaunchAgent installed but not loaded. `openclaw doctor` reports this. After a repair, `openclaw doctor --fix` starts the Gateway again unless you stopped it with `openclaw gateway stop --disable`. In that case, run `openclaw gateway start`, with the same profile.
+- If the update was interrupted, run `openclaw update` again, or use Doctor and triage, before you start the Gateway.
 
 ## Safety valves and observability
 
-- **Crash-loop breaker:** 3 unclean boots within 5 minutes trip a breaker that
-  suppresses auto-start side services on the next boot, so a crashing gateway
-  does not amplify itself. A continuously stable safe-mode gateway rechecks the
-  breaker after the full unclean-boot window drains and then resumes deferred
-  channel auto-start without requiring another gateway restart.
+While the crash-loop protection is active, the Gateway does not start channels automatically.
+You can still connect to it. It starts the channels once it has been stable for long enough;
+channels you stopped yourself stay stopped.
 
-  When the breaker is tripped, the **control plane still starts**, but channel
-  plugins (and other auto-started side services) stay down until an operator
-  manually overrides the suppression or the full window drains with no unclean
-  boots. Recovery preserves channels that an operator manually stopped and any
-  separate development-mode suppression. Gateway logs look like:
-  `channel autostart suppressed by crash-loop breaker; refusing automatic
-start for <channel>… Start a channel manually with: openclaw gateway call
-channels.start --params '{"channel":"<id>"}'`
+If the Gateway is reachable but channels stay down, check `openclaw gateway status --deep` and
+`openclaw channels status --probe`, and fix the startup error. To start one channel anyway:
 
-  Operator recovery SOP:
+```bash
+openclaw gateway call channels.start --params '{"channel":"<id>"}'
+```
 
-  1. Confirm the gateway process is up (`openclaw gateway status` / LaunchAgent
-     or systemd unit still running). A “channel disconnected” symptom often
-     means suppressed autostart, not a dead gateway.
-  2. Inspect channel state: `openclaw channels status` (add `--probe` when
-     useful). Look for stopped / not connected accounts while the gateway
-     itself is healthy.
-  3. Fix the root cause of the unclean boots (bad config, plugin crash on
-     start, missing secrets) before forcing channels back up.
-  4. Manually start a channel while suppression is active:
+If startup stops with a migration or state error, run `openclaw doctor --fix` with the same
+state and configuration.
 
-     ```bash
-     openclaw gateway call channels.start --params '{"channel":"<id>"}'
-     # optional: {"channel":"<id>","accountId":"<account>"}
-     ```
+## Verify recovery after an update
 
-     `channels.start` is a **manual** override; it does not disable the
-     breaker for other channels.
-
-  5. Or leave the healthy gateway running until the full unclean-boot window
-     drains. The same process logs that the restart-loop breaker recovered and
-     starts the deferred configured channels.
-     If that message does not appear after the window plus one health-monitor
-     interval, inspect the gateway logs and run `openclaw doctor` before
-     restarting.
-
-  See also [Gateway](/gateway) (safe mode paragraph) for the same control-plane
-  vs channel-autostart split.
-
-- **Main-session attempt budget:** three charged automatic dispatch attempts
-  per interrupted cycle; exhaustion tombstones that session until it is
-  inspected and replaced.
-- **Metrics:** recovery activity is exported via
-  [Prometheus](/gateway/prometheus) as `openclaw_session_recovery_total` and
-  `openclaw_session_recovery_age_seconds`.
-- **Logs:** recovery decisions are logged under the
-  `main-session-restart-recovery` and `subagent-interrupted-resume`
-  subsystems.
-- **Reply hooks:** resumed turns run currently loaded `before_agent_reply`
-  hooks under the normal user-trigger rules. Automatically delivered replies
-  also run the normal `reply_payload_sending` hook before channel delivery,
-  with the recovered session, run, account, and conversation context.
-
-## What is not resumed
-
-- Sessions excluded from main-session recovery because another owner already
-  handles them: subagent sessions (subagent recovery), cron sessions (the
-  scheduler re-runs on schedule), and ACP-managed sessions (the connected IDE
-  or client owns the resume).
-- Work that was never admitted: messages arriving during the drain window are
-  rejected with an explicit restart error rather than silently queued into a
-  dying process.
-- Gateway terminal PTYs, including operator- and agent-owned terminals. They
-  are process-local and end when the Gateway restarts.
-- Standalone embedded turns cannot take over a main session with pending
-  restart recovery because they do not share the gateway's lifecycle owner.
-  Run the turn through the gateway or reset it there with `/new` or `/reset`.
+1. Check that the Gateway is ready.
+2. Open each conversation that was running. It should show new work or an error you can act on.
+3. Check that queued messages ran or show as failed.
+4. Check that replies reached their channels. A healthy Gateway does not prove that.

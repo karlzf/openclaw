@@ -1,11 +1,14 @@
 {
   "id": "line",
+  "categories": ["channels"],
   "doctorContract": {
-    "stateMigrations": true
+    "stateMigrations": [{ "id": "line-pre-drain-spool-rows" }]
   },
   "name": "LINE",
   "description": "OpenClaw LINE channel plugin for LINE Bot API chats.",
-  "icon": "https://cdn.simpleicons.org/line",
+  "homepage": "https://developers.line.biz/en/services/messaging-api/",
+  "privacyPolicyUrl": "https://www.lycorp.co.jp/en/company/privacypolicy/",
+  "termsOfServiceUrl": "https://terms2.line.me/LINE_Developers_Agreement",
   "activation": {
     "onStartup": false
   },

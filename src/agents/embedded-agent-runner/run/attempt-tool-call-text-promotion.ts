@@ -1,62 +1,92 @@
-/** Promotes safe standalone text tool calls into structured stream events. */
 import { randomUUID } from "node:crypto";
-import { stripCompactionReplayCheckpointInPlace } from "@openclaw/ai/transports";
+import { providerRequestObservation, providerSnapshotText } from "@openclaw/ai/internal/shared";
+import { captureStreamToolTiming } from "@openclaw/llm-core/event-stream";
 import {
   createPromotedPlainTextToolCallEvents,
+  findOpenTextToolCallNames,
   normalizePlainTextToolCallStreamEvents,
+  parseStandalonePlainTextToolCallBlocks,
   projectScrubbedPlainTextToolCallMessage,
   projectStandalonePlainTextToolCallMessage as projectPlainTextToolCallMessage,
   type PlainTextToolCallBlock,
   type PlainTextToolCallMessageNormalization,
   type PlainTextToolCallNameMatcher,
 } from "../../../../packages/tool-call-repair/src/index.js";
-import { findCodeRegions } from "../../../shared/text/code-regions.js";
+import { mapAssistantMessageStream } from "../../../llm/utils/stream-wrapper.js";
+import { createCodeRegionResolver } from "../../../shared/text/code-regions.js";
 import type { StreamFn } from "../../runtime/index.js";
+import { createStreamIteratorWrapper } from "../../stream-iterator-wrapper.js";
+import { isThinkingLikeBlock } from "../../thinking-block.js";
 import { couldNormalizeToolNamePrefixToAllowedTool } from "../../tool-policy.js";
-import { resolveToolCallName } from "./attempt-tool-call-name-resolution.js";
+import {
+  findDeclaredTool,
+  resolveToolCallName,
+  type ToolCallGuard,
+} from "./attempt-tool-call-name-resolution.js";
 
 type AssistantStream = Awaited<ReturnType<StreamFn>>;
-
-function createStandaloneTextToolCallId(): string {
-  return `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
-}
-
-function isRetainableNonVisibleBlock(block: Record<string, unknown>): boolean {
-  return block.type === "thinking" || block.type === "redacted_thinking";
-}
-
 const STANDALONE_TEXT_TOOL_CALL_PROMOTION_STOP_REASONS = new Set<unknown>(["stop", "toolUse"]);
 
-function createStandaloneToolCallNameMatcher(
+function createTextToolCallPolicy(
+  context: Parameters<StreamFn>[1],
   allowedToolNames: Set<string>,
-): PlainTextToolCallNameMatcher {
-  return {
-    hasExactName: (name) => Boolean(resolveToolCallName(name, allowedToolNames, undefined, true)),
+  guard?: ToolCallGuard,
+) {
+  const resolveToolName = (name: string) => {
+    const requested = name.trim();
+    const declared = findDeclaredTool(requested, context.tools, guard);
+    if (declared) {
+      return declared.callable ? declared.name : null;
+    }
+    return resolveToolCallName(
+      requested,
+      allowedToolNames,
+      undefined,
+      true,
+      guard?.reservedToolNames,
+    );
+  };
+  const matcher: PlainTextToolCallNameMatcher = {
+    hasExactName: (name) => Boolean(resolveToolName(name)),
     hasNamePrefix: (prefix) => couldNormalizeToolNamePrefixToAllowedTool(prefix, allowedToolNames),
   };
+  const resolveProtectedRanges = createCodeRegionResolver();
+  const scrub = (message: unknown, preserveEmptyTextBlocks?: boolean) =>
+    projectScrubbedPlainTextToolCallMessage({
+      forceIncompleteCandidates: true,
+      matcher,
+      message,
+      preserveEmptyTextBlocks,
+      resolveProtectedRanges,
+      requireAssistantRole: true,
+    });
+  return { allowedToolNames, matcher, resolveProtectedRanges, resolveToolName, scrub };
 }
 
 function wrapStreamPromoteStandaloneTextToolCalls(
   stream: AssistantStream,
-  allowedToolNames: Set<string>,
+  policy: ReturnType<typeof createTextToolCallPolicy>,
+  observeTools: boolean | undefined,
+  onResult?: (scrubbedEndingToolName: string | undefined, openToolNames: string[]) => void,
 ): AssistantStream {
-  const matcher = createStandaloneToolCallNameMatcher(allowedToolNames);
+  const { allowedToolNames, matcher, resolveProtectedRanges, resolveToolName, scrub } = policy;
+  const timing = captureStreamToolTiming(stream, observeTools);
   const promotedIdBySource = new Map<string, string>();
+  let scrubbedEndingToolName: string | undefined;
   const normalizeTerminalMessage = (params: {
     allowPromotion: boolean;
     message: unknown;
     preserveEmptyTextBlocks?: boolean;
   }): PlainTextToolCallMessageNormalization => {
-    const scrubbed = projectScrubbedPlainTextToolCallMessage({
-      forceIncompleteCandidates: true,
-      matcher,
-      message: params.message,
-      preserveEmptyTextBlocks: params.preserveEmptyTextBlocks,
-      resolveProtectedRanges: findCodeRegions,
-      requireAssistantRole: true,
-    });
+    const scrubbed = scrub(params.message, params.preserveEmptyTextBlocks);
+    scrubbedEndingToolName = scrubbed?.endingCall
+      ? (parseStandalonePlainTextToolCallBlocks(scrubbed.endingCall)?.at(-1)?.name ??
+        /^\s*(?:<function=([^<>\s]+)>|\[(?:tool:)?([^\]\s]+)\])/
+          .exec(scrubbed.endingCall)
+          ?.slice(1)
+          .find(Boolean))
+      : undefined;
     if (scrubbed) {
-      stripCompactionReplayCheckpointInPlace(scrubbed.message);
       return { kind: "scrubbed", ...scrubbed };
     }
     if (!params.allowPromotion) {
@@ -69,62 +99,72 @@ function wrapStreamPromoteStandaloneTextToolCalls(
     ): Record<string, unknown> => {
       const sourceKey = `${ordinal}:${block.start}:${block.end}`;
       ordinal += 1;
-      let id = promotedIdBySource.get(sourceKey);
-      if (!id) {
-        id = createStandaloneTextToolCallId();
-        promotedIdBySource.set(sourceKey, id);
-      }
+      const id =
+        promotedIdBySource.get(sourceKey) || `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+      promotedIdBySource.set(sourceKey, id);
       return {
         type: "toolCall",
         id,
         name,
         arguments: block.arguments,
-        partialArgs: JSON.stringify(block.arguments),
       };
     };
     const promoted = projectPlainTextToolCallMessage({
       allowedStopReasons: STANDALONE_TEXT_TOOL_CALL_PROMOTION_STOP_REASONS,
       allowedToolNames,
       createToolCallBlock: createStableToolCallBlock,
-      isRetainableNonTextBlock: isRetainableNonVisibleBlock,
+      isRetainableNonTextBlock: isThinkingLikeBlock,
       message: params.message,
       requireAssistantRole: true,
-      resolveProtectedRanges: findCodeRegions,
-      resolveToolName: (name) => resolveToolCallName(name, allowedToolNames, undefined, true),
+      resolveProtectedRanges,
+      resolveToolName,
     });
-    if (promoted) {
-      stripCompactionReplayCheckpointInPlace(promoted.message);
-    }
     return promoted ? { kind: "promoted", ...promoted } : undefined;
   };
 
   const originalResult = stream.result.bind(stream);
   stream.result = async () => {
     const message = await originalResult();
-    const reason =
-      message && typeof message === "object"
-        ? (message as { stopReason?: unknown }).stopReason
-        : undefined;
-    return (normalizeTerminalMessage({
-      allowPromotion: STANDALONE_TEXT_TOOL_CALL_PROMOTION_STOP_REASONS.has(reason),
+    const normalized = normalizeTerminalMessage({
+      allowPromotion: STANDALONE_TEXT_TOOL_CALL_PROMOTION_STOP_REASONS.has(message.stopReason),
       message,
-    })?.message ?? message) as Awaited<ReturnType<typeof originalResult>>;
+    });
+    onResult?.(scrubbedEndingToolName, findOpenTextToolCallNames(message, resolveProtectedRanges));
+    return (normalized?.message ?? message) as Awaited<ReturnType<typeof originalResult>>;
   };
 
   const originalAsyncIterator = stream[Symbol.asyncIterator].bind(stream);
-  const wrappedAsyncIterator = async function* () {
+  const wrappedAsyncIterator = function () {
+    const sourceIterator = originalAsyncIterator();
     const source = {
-      [Symbol.asyncIterator]: originalAsyncIterator,
+      [Symbol.asyncIterator]: () => sourceIterator,
     } as AsyncIterable<unknown>;
-    yield* normalizePlainTextToolCallStreamEvents(source, {
+    const normalized = normalizePlainTextToolCallStreamEvents(source, {
+      ...timing,
       createPromotedToolCallEvents: createPromotedPlainTextToolCallEvents,
       matcher,
       normalizeTerminalMessage,
-      // findCodeRegions resolves exactly the CommonMark fenced/indented/inline code shapes
-      // the carried fence scan models (and yields to the full parse for the rest), so its
-      // protection is safe to trust from the fast path.
       protectedRangesFenceCompatible: true,
-      resolveProtectedRanges: findCodeRegions,
+      resolveProtectedRanges,
+    })[Symbol.asyncIterator]();
+    let started = false;
+    return createStreamIteratorWrapper({
+      iterator: normalized,
+      next: (iterator) => {
+        started = true;
+        return iterator.next();
+      },
+      onReturn: async (iterator, value) => {
+        const unopened = !started;
+        started = true;
+        try {
+          return (await iterator.return?.(value)) ?? { done: true, value: undefined };
+        } finally {
+          if (unopened) {
+            await sourceIterator.return?.(value);
+          }
+        }
+      },
     });
   };
   if (!Reflect.set(stream, Symbol.asyncIterator, wrappedAsyncIterator)) {
@@ -134,21 +174,39 @@ function wrapStreamPromoteStandaloneTextToolCalls(
   return stream;
 }
 
-/** Promotes standalone plain-text tool-call replies into structured toolCall blocks when safe. */
 export function wrapStreamFnPromoteStandaloneTextToolCalls(
   baseFn: StreamFn,
   allowedToolNames?: Set<string>,
+  onResult?: (scrubbedEndingToolName: string | undefined, openToolNames: string[]) => void,
+  guard?: ToolCallGuard,
 ): StreamFn {
   if (!allowedToolNames || allowedToolNames.size === 0) {
     return baseFn;
   }
   return (model, context, streamOptions) => {
-    const maybeStream = baseFn(model, context, streamOptions);
-    if (maybeStream && typeof maybeStream === "object" && "then" in maybeStream) {
-      return Promise.resolve(maybeStream).then((stream) =>
-        wrapStreamPromoteStandaloneTextToolCalls(stream, allowedToolNames),
-      );
-    }
-    return wrapStreamPromoteStandaloneTextToolCalls(maybeStream, allowedToolNames);
+    const policy = createTextToolCallPolicy(context, allowedToolNames, guard);
+    const options = providerSnapshotText.withProjection(streamOptions ?? {}, (text, partEnds) => {
+      const scrubbed = policy.scrub({ role: "assistant", content: text });
+      if (scrubbed && partEnds) {
+        partEnds.forEach((end, index) => {
+          partEnds[index] =
+            end -
+            scrubbed.ranges.reduce(
+              (removed, range) => removed + Math.max(0, Math.min(end, range.end) - range.start),
+              0,
+            );
+        });
+      }
+      const projected = scrubbed?.message.content;
+      return typeof projected === "string" ? projected : text;
+    });
+    return mapAssistantMessageStream(baseFn(model, context, options), (stream) =>
+      wrapStreamPromoteStandaloneTextToolCalls(
+        stream,
+        policy,
+        providerRequestObservation.timingInterest(streamOptions),
+        onResult,
+      ),
+    );
   };
 }

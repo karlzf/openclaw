@@ -1,6 +1,7 @@
 package ai.openclaw.app.ui
 
 import ai.openclaw.app.MainViewModel
+import ai.openclaw.app.ui.chat.ChatOfflineNoticeKind
 import ai.openclaw.app.ui.chat.ChatScreen
 import ai.openclaw.app.ui.chat.rememberChatRealtimeTalkLauncher
 import ai.openclaw.app.ui.design.ClawScaffold
@@ -12,6 +13,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.unit.dp
+import androidx.window.layout.DisplayFeature
 
 @Composable
 internal fun UnifiedChatShellScreen(
@@ -21,6 +23,10 @@ internal fun UnifiedChatShellScreen(
   onOpenDashboard: (String) -> Unit,
   onOpenGatewaySettings: () -> Unit,
   onOpenProvidersModels: () -> Unit,
+  allowDesktopHandoffPresentation: Boolean,
+  tabletopPanes: TabletopPaneBounds? = null,
+  features: List<DisplayFeature> = emptyList(),
+  offlineNotice: ChatOfflineNoticeKind,
 ) {
   val talkModeEnabled by viewModel.talkModeEnabled.collectAsState()
   val startTalk = rememberChatRealtimeTalkLauncher(viewModel)
@@ -32,6 +38,7 @@ internal fun UnifiedChatShellScreen(
   ) {
     ChatScreen(
       viewModel = viewModel,
+      offlineNotice = offlineNotice,
       talkActive = talkModeEnabled,
       showSidebarButton = showSidebarButton,
       onOpenSidebar = onOpenSidebar,
@@ -45,6 +52,9 @@ internal fun UnifiedChatShellScreen(
       onOpenDashboard = onOpenDashboard,
       onOpenGatewaySettings = onOpenGatewaySettings,
       onOpenProvidersModels = onOpenProvidersModels,
+      allowDesktopHandoffPresentation = allowDesktopHandoffPresentation,
+      tabletopPanes = tabletopPanes,
+      features = features,
     )
   }
 }

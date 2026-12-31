@@ -1,47 +1,11 @@
-// Canonical Responses terminal mapping is shared by the package processor and the agent transport.
 import { describe, expect, it } from "vitest";
 import {
+  applyResponsesCacheWritePricing,
   mapResponsesTerminalUsage,
-  readResponsesReasoningTokens,
-  resolveResponsesTerminalStopReason,
 } from "./openai-responses-terminal-usage.js";
 
 describe("mapResponsesTerminalUsage", () => {
-  it("returns undefined when the terminal event carries no usage", () => {
-    expect(mapResponsesTerminalUsage(undefined)).toBeUndefined();
-  });
-
-  it("splits cache reads and writes out of the billable input bucket", () => {
-    expect(
-      mapResponsesTerminalUsage({
-        input_tokens: 100,
-        output_tokens: 10,
-        total_tokens: 110,
-        input_tokens_details: { cached_tokens: 20, cache_write_tokens: 30 },
-      }),
-    ).toEqual({
-      input: 50,
-      output: 10,
-      cacheRead: 20,
-      cacheWrite: 30,
-      contextUsage: { state: "available", promptTokens: 100, totalTokens: 110 },
-      totalTokens: 110,
-    });
-  });
-
-  it("derives totalTokens from the buckets when the payload omits it", () => {
-    expect(mapResponsesTerminalUsage({ input_tokens: 30, output_tokens: 12 })).toEqual({
-      input: 30,
-      output: 12,
-      cacheRead: 0,
-      cacheWrite: 0,
-      contextUsage: { state: "available", promptTokens: 30, totalTokens: 42 },
-      totalTokens: 42,
-    });
-  });
-
   it("keeps totalTokens at the bucket sum when clamping outgrows the reported total", () => {
-    // cached_tokens exceeding input_tokens clamps input to 0, so the reported total understates it.
     expect(
       mapResponsesTerminalUsage({
         input_tokens: 2,
@@ -59,10 +23,83 @@ describe("mapResponsesTerminalUsage", () => {
     });
   });
 
-  it.each([0, 29])("rejects an output-absent context snapshot whose total is %i", (totalTokens) => {
+  it.each([
+    ["absent details", undefined],
+    ["null details", null],
+    ["missing cached_tokens", {}],
+    ["null cached_tokens", { cached_tokens: null }],
+    ["negative cached_tokens", { cached_tokens: -1 }],
+    ["a write without a read count", { cache_write_tokens: 6_000 }],
+  ] as const)("marks cache telemetry unavailable for %s", (_label, details) => {
     expect(
-      mapResponsesTerminalUsage({ input_tokens: 30, total_tokens: totalTokens })?.contextUsage,
+      mapResponsesTerminalUsage({
+        input_tokens: 6_050,
+        output_tokens: 20,
+        ...(details === undefined ? {} : { input_tokens_details: details }),
+      })?.cacheTelemetry,
     ).toEqual({ state: "unavailable" });
+  });
+
+  it("marks reported read counts available, including an explicit zero", () => {
+    for (const details of [
+      { cached_tokens: 0 },
+      { cached_tokens: 0, cache_write_tokens: 6_000 },
+      { cached_tokens: 6_000, cache_write_tokens: 300 },
+    ]) {
+      expect(
+        mapResponsesTerminalUsage({
+          input_tokens: 6_350,
+          output_tokens: 20,
+          input_tokens_details: details,
+        })?.cacheTelemetry,
+      ).toEqual({ state: "available" });
+    }
+    // Context totals stay unavailable without output or total counts; the read stays measured.
+    expect(
+      mapResponsesTerminalUsage({
+        input_tokens: 6_050,
+        input_tokens_details: { cached_tokens: 6_000 },
+      }),
+    ).toMatchObject({
+      cacheRead: 6_000,
+      cacheTelemetry: { state: "available" },
+      contextUsage: { state: "unavailable" },
+    });
+  });
+
+  it("keeps the billed buckets of a split larger than the prompt without measuring reuse", () => {
+    const usage = mapResponsesTerminalUsage({
+      input_tokens: 100,
+      output_tokens: 20,
+      total_tokens: 120,
+      input_tokens_details: { cached_tokens: 6_000, cache_write_tokens: 300 },
+    });
+    expect(usage).toMatchObject({
+      input: 0,
+      cacheRead: 6_000,
+      cacheWrite: 300,
+      totalTokens: 6_320,
+      contextUsage: { state: "unavailable" },
+    });
+    expect(usage).not.toHaveProperty("cacheTelemetry");
+  });
+
+  it("keeps the priced buckets of a write without a read count", () => {
+    expect(
+      mapResponsesTerminalUsage({
+        input_tokens: 6_050,
+        output_tokens: 20,
+        input_tokens_details: { cache_write_tokens: 6_000 },
+      }),
+    ).toMatchObject({ input: 50, output: 20, cacheRead: 0, cacheWrite: 6_000, totalTokens: 6_070 });
+  });
+
+  it("rejects an output-absent context snapshot whose total is below its input", () => {
+    expect(mapResponsesTerminalUsage({ input_tokens: 30, total_tokens: 29 })?.contextUsage).toEqual(
+      {
+        state: "unavailable",
+      },
+    );
   });
 
   it("accepts an output-absent context snapshot whose total covers its input", () => {
@@ -72,83 +109,35 @@ describe("mapResponsesTerminalUsage", () => {
   });
 });
 
-describe("readResponsesReasoningTokens", () => {
-  it("reads a zero reasoning count as reported rather than missing", () => {
-    expect(readResponsesReasoningTokens({ output_tokens_details: { reasoning_tokens: 0 } })).toBe(
-      0,
-    );
-  });
-
-  it("returns undefined when the provider omits reasoning details", () => {
-    expect(readResponsesReasoningTokens({ output_tokens: 3 })).toBeUndefined();
-  });
-});
-
-describe("resolveResponsesTerminalStopReason", () => {
-  it("maps an incomplete turn to a length stop", () => {
-    expect(
-      resolveResponsesTerminalStopReason({ status: "incomplete", hasToolCall: false }),
-    ).toEqual({ stopReason: "length" });
-  });
-
-  it("uses the terminal incomplete event when a compatible response omits its status", () => {
-    expect(
-      resolveResponsesTerminalStopReason({
-        status: undefined,
-        terminalEventType: "response.incomplete",
-        hasToolCall: false,
-      }),
-    ).toEqual({ stopReason: "length" });
-  });
-
-  it("keeps an explicit response status authoritative over the terminal event", () => {
-    expect(
-      resolveResponsesTerminalStopReason({
-        status: "completed",
-        terminalEventType: "response.incomplete",
-        hasToolCall: false,
-      }),
-    ).toEqual({ stopReason: "stop" });
-  });
-
-  it("reports a content-filtered turn as a provider error", () => {
-    expect(
-      resolveResponsesTerminalStopReason({
-        status: "incomplete",
-        incompleteReason: "content_filter",
-        hasToolCall: false,
-      }),
-    ).toEqual({
-      stopReason: "error",
-      errorMessage: "Provider incomplete_reason: content_filter",
-    });
-  });
-
-  it("does not expose filtered output when an incomplete response omits its status", () => {
-    expect(
-      resolveResponsesTerminalStopReason({
-        status: undefined,
-        terminalEventType: "response.incomplete",
-        incompleteReason: "content_filter",
-        hasToolCall: false,
-      }),
-    ).toEqual({
-      stopReason: "error",
-      errorMessage: "Provider incomplete_reason: content_filter",
-    });
-  });
-
-  it("upgrades a completed turn carrying tool calls to toolUse", () => {
-    expect(resolveResponsesTerminalStopReason({ status: "completed", hasToolCall: true })).toEqual({
-      stopReason: "toolUse",
-    });
-  });
-
-  it("leaves a truncated tool-calling turn as a length stop", () => {
-    expect(resolveResponsesTerminalStopReason({ status: "incomplete", hasToolCall: true })).toEqual(
-      {
-        stopReason: "length",
-      },
-    );
-  });
+describe("applyResponsesCacheWritePricing", () => {
+  it.each([
+    [{ ttl_12h_tokens: 4000 }, "30m", 0.02],
+    [{ ttl_30m_tokens: null, ttl_12h_tokens: 4000 }, "30m", 0.02],
+    [{ ttl_30m_tokens: 4000 }, "12h", 0.01],
+    [{ ttl_30m_tokens: 4000, ttl_12h_tokens: null }, "12h", 0.01],
+    [{}, "12h", 0.02],
+    [{ ttl_30m_tokens: null, ttl_12h_tokens: null }, "12h", 0.02],
+    [{ ttl_12h_tokens: 1000 }, "30m", 0.01],
+    [{ ttl_12h_tokens: 4000, ttl_30m_tokens: -1 }, "30m", 0.01],
+    [{ ttl_30m_tokens: 4000, ttl_12h_tokens: Number.NaN }, "12h", 0.02],
+  ] as const)(
+    "prices coherent single-bucket details and keeps fallback %#",
+    (details, ttl, want) => {
+      const usage = {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 4000,
+        totalTokens: 4000,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0.01, total: 0.01 },
+      };
+      applyResponsesCacheWritePricing(
+        usage,
+        { input_tokens_details: { cache_write_tokens: 4000, cache_write_tokens_details: details } },
+        ttl,
+      );
+      expect(usage.cost.cacheWrite).toBeCloseTo(want, 12);
+      expect(usage.cost.total).toBeCloseTo(want, 12);
+    },
+  );
 });

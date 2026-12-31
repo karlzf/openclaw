@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import Testing
 @testable import OpenClaw
@@ -5,6 +6,22 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct TailscaleIntegrationSectionTests {
+    @Test func `dashboard link uses the configured Control UI path`() async throws {
+        let host = "gateway-host.tailnet-example.ts.net"
+        let configPath = TestIsolation.tempConfigPath()
+        defer { try? FileManager.default.removeItem(atPath: configPath) }
+
+        try await TestIsolation.withIsolatedState(env: ["OPENCLAW_CONFIG_PATH": configPath]) {
+            #expect(TailscaleIntegrationSection.dashboardURL(host: host)?.absoluteString ==
+                "https://gateway-host.tailnet-example.ts.net/")
+
+            try Data(#"{"gateway":{"controlUi":{"basePath":" control "}}}"#.utf8)
+                .write(to: URL(fileURLWithPath: configPath))
+            #expect(TailscaleIntegrationSection.dashboardURL(host: host)?.absoluteString ==
+                "https://gateway-host.tailnet-example.ts.net/control/")
+        }
+    }
+
     @Test func `cli installation requires an executable candidate`() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -21,11 +38,12 @@ struct TailscaleIntegrationSectionTests {
         #expect(!TailscaleService.hasExecutableCLI(at: [nonExecutable.path]))
     }
 
-    @Test func `cli-only tailscale status is detected as installed and running`() {
+    @Test(arguments: [false, true])
+    func `local daemon status works without a GUI or a known CLI path`(cliInstalled: Bool) {
         let service = TailscaleService(isInstalled: false, isRunning: false)
         service.applyStatusEvidence(
             appInstalled: false,
-            cliInstalled: true,
+            cliInstalled: cliInstalled,
             apiResponse: TailscaleService.TailscaleAPIResponse(
                 status: "Running",
                 deviceName: "april",
@@ -40,12 +58,46 @@ struct TailscaleIntegrationSectionTests {
         #expect(service.statusError == nil)
     }
 
-    @Test func `installed cli-only tailscale without a running daemon is detected`() {
+    @Test(arguments: [
+        (nil, nil),
+        (nil, "100.66.5.89"),
+        ("100.66.5.88", nil),
+        ("100.66.5.88", "100.66.5.89"),
+        ("192.168.64.3", "192.168.64.3"),
+    ] as [(String?, String?)])
+    func `foreign or non-tailnet API status cannot identify this Mac`(apiIP: String?, fallbackIP: String?) {
+        let service = TailscaleService(
+            isInstalled: true,
+            isRunning: true,
+            tailscaleHostname: "previous.tailnet-example.ts.net",
+            tailscaleIP: "100.66.5.88")
+        service.applyStatusEvidence(
+            appInstalled: false,
+            cliInstalled: false,
+            apiResponse: TailscaleService.TailscaleAPIResponse(
+                status: "Running",
+                deviceName: "nat-host",
+                tailnetName: "tailnet-example.ts.net",
+                iPv4: apiIP),
+            fallbackIP: fallbackIP)
+
+        #expect(!service.isInstalled)
+        #expect(!service.isRunning)
+        #expect(service.tailscaleHostname == nil)
+        #expect(service.tailscaleIP == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func `installed cli-only tailscale without a running daemon is detected`(foreignAPI: Bool) {
         let service = TailscaleService(isInstalled: false, isRunning: false)
         service.applyStatusEvidence(
             appInstalled: false,
             cliInstalled: true,
-            apiResponse: nil,
+            apiResponse: foreignAPI ? TailscaleService.TailscaleAPIResponse(
+                status: "Running",
+                deviceName: "nat-host",
+                tailnetName: "tailnet-example.ts.net",
+                iPv4: "100.66.5.77") : nil,
             fallbackIP: nil)
 
         #expect(service.isInstalled)
@@ -72,12 +124,17 @@ struct TailscaleIntegrationSectionTests {
         #expect(service.statusError == "Tailscale is not installed")
     }
 
-    @Test func `known cli installation can use interface fallback`() {
+    @Test(arguments: [false, true])
+    func `known cli installation can use interface fallback`(foreignAPI: Bool) {
         let service = TailscaleService(isInstalled: false, isRunning: false)
         service.applyStatusEvidence(
             appInstalled: false,
             cliInstalled: true,
-            apiResponse: nil,
+            apiResponse: foreignAPI ? TailscaleService.TailscaleAPIResponse(
+                status: "Running",
+                deviceName: "nat-host",
+                tailnetName: "tailnet-example.ts.net",
+                iPv4: "100.66.5.77") : nil,
             fallbackIP: "100.66.5.88")
 
         #expect(service.isInstalled)
@@ -88,27 +145,32 @@ struct TailscaleIntegrationSectionTests {
         #expect(service.statusError == nil)
     }
 
-    @Test func `concurrent status checks share one request`() async {
+    @Test(arguments: ["neither", "initial", "joined"])
+    func `concurrent status checks share one request despite waiter cancellation`(cancelledWaiter: String) async {
         let loader = TailscaleStatusLoader()
         let completion = TailscaleStatusCompletion()
-        let joinBarrier = TailscaleStatusJoinBarrier()
+        let joinBarrier = AsyncTestGate()
         let service = TailscaleService(
-            isInstalled: true,
+            isInstalled: false,
             isRunning: true,
-            tailscaleHostname: "april.tail7a0b9.ts.net",
-            tailscaleIP: "100.66.5.88",
-            appInstallationProbe: { true },
+            appInstallationProbe: { false },
             cliInstallationProbe: { false },
-            statusDataLoader: loader.load,
-            statusCheckJoinHandler: { await joinBarrier.signal() })
+            statusDataLoader: loader.load)
 
         let first = Task { await service.checkTailscaleStatus() }
         await loader.waitForRequestStart()
-        let second = Task {
+        let second = Task { @MainActor in
+            // The test cannot resume on MainActor until this waiter suspends in the status check.
+            joinBarrier.open()
             await service.checkTailscaleStatus()
             await completion.markFinished()
         }
         await joinBarrier.wait()
+        if cancelledWaiter == "initial" {
+            first.cancel()
+        } else if cancelledWaiter == "joined" {
+            second.cancel()
+        }
 
         #expect(await loader.requestCount == 1)
         #expect(await completion.finishedCount == 0)
@@ -118,98 +180,86 @@ struct TailscaleIntegrationSectionTests {
         await second.value
 
         #expect(await completion.finishedCount == 1)
-        #expect(service.tailscaleIP == "100.66.5.88")
+        #expect(await loader.requestWasCancelled == false)
+        #expect(!service.isRunning)
 
         await service.checkTailscaleStatus()
         #expect(await loader.requestCount == 2)
     }
 
-    @Test func `general tailscale hydration does not rewrite existing config`() async throws {
-        let stateDir = FileManager().temporaryDirectory
-            .appendingPathComponent("openclaw-state-\(UUID().uuidString)", isDirectory: true)
-        let configPath = stateDir.appendingPathComponent("openclaw.json")
-
-        defer { try? FileManager().removeItem(at: stateDir) }
-
-        try FileManager().createDirectory(at: stateDir, withIntermediateDirectories: true)
-        let initialConfig = """
-        {
-          "meta": {
-            "lastTouchedVersion": "2026.3.28",
-            "lastTouchedAt": "2026-03-31T13:15:24.532Z"
-          },
-          "wizard": {
-            "lastRunAt": "2026-03-30T14:24:54.570Z",
-            "lastRunVersion": "2026.3.24"
-          },
-          "gateway": {
-            "mode": "local",
-            "port": 18789,
-            "bind": "auto",
-            "tailscale": {
-              "mode": "serve"
-            },
-            "auth": {
-              "mode": "token",
-              "token": "existing-token"
-            }
-          }
+    @Test func `general tailscale hydration does not rewrite existing config`() async {
+        let loaded = TailscaleIntegrationSection.loadedSettings(from: [
+            "gateway": [
+                "mode": "local",
+                "bind": "auto",
+                "tailscale": ["mode": "serve"],
+                "auth": ["mode": "token", "token": "existing-token"], // pragma: allowlist secret
+            ],
+        ])
+        var saveCount = 0
+        let outcome = await TailscaleIntegrationSection.applySettingsIfChanged(
+            currentSettings: loaded.snapshot,
+            lastAppliedSettings: loaded.snapshot)
+        { _ in
+            saveCount += 1
+            return .saved
         }
-        """
-
-        try initialConfig.write(to: configPath, atomically: true, encoding: .utf8)
-
-        try await TestIsolation.withEnvValues([
-            "OPENCLAW_STATE_DIR": stateDir.path,
-            "OPENCLAW_CONFIG_PATH": configPath.path,
-        ]) {
-            let before = try Data(contentsOf: configPath)
-            let root = try #require(
-                JSONSerialization.jsonObject(with: before) as? [String: Any])
-
-            await TailscaleIntegrationSection.simulateHydrationApplyForTesting(
-                root: root,
-                connectionMode: .local,
-                isPaused: true,
-                saveRoot: { root in
-                    OpenClawConfigFile.saveDict(root, allowGatewayAuthMutation: true)
-                })
-
-            let after = try Data(contentsOf: configPath)
-            #expect(after == before)
-
-            let afterRoot = try #require(
-                JSONSerialization.jsonObject(with: after) as? [String: Any])
-            let gateway = try #require(afterRoot["gateway"] as? [String: Any])
-            let auth = try #require(gateway["auth"] as? [String: Any])
-            let meta = try #require(afterRoot["meta"] as? [String: Any])
-            let wizard = try #require(afterRoot["wizard"] as? [String: Any])
-
-            #expect(gateway["bind"] as? String == "auto")
-            #expect(auth["mode"] as? String == "token")
-            #expect(auth["token"] as? String == "existing-token") // pragma: allowlist secret
-            #expect(meta["lastTouchedAt"] as? String == "2026-03-31T13:15:24.532Z")
-            #expect(wizard["lastRunAt"] as? String == "2026-03-30T14:24:54.570Z")
-            #expect(wizard["lastRunVersion"] as? String == "2026.3.24")
-        }
+        #expect(outcome == .unchanged)
+        #expect(saveCount == 0)
     }
 
-    @Test func `unchanged tailscale apply clears stale messages`() {
-        let messages = TailscaleIntegrationSection.messagesForTesting(
-            didApply: false,
-            success: true,
-            connectionMode: .local,
-            isPaused: false)
+    @Test(arguments: [
+        ["mode": "token", "token": "existing-token"], // pragma: allowlist secret
+        ["mode": "password", "password": "existing-password"], // pragma: allowlist secret
+    ])
+    func `turning tailscale off keeps gateway authentication`(credentials: [String: String]) async {
+        let saved = SavedConfigRoot()
+        let outcome = await TestIsolation.withIsolatedState(defaults: [connectionModeKey: "local"]) {
+            let state = AppStateStore.shared
+            let previousMode = state.connectionMode
+            state.connectionMode = .local
+            defer { state.connectionMode = previousMode }
+            // A loaded document with no local-only save goes through the connected config.set path.
+            let overrides = ConfigStore.Overrides(
+                loadLocal: {
+                    var auth: [String: Any] = credentials
+                    auth["allowTailscale"] = true
+                    return ["gateway": ["mode": "local", "tailscale": ["mode": "serve"], "auth": auth]]
+                },
+                saveGateway: { saved.root = $0 })
+            return await ConfigStore.$scopedOverrides.withValue(overrides) {
+                await TailscaleIntegrationSection.saveTailscaleSettings(
+                    settings: GatewayTailscaleSettingsSnapshot(
+                        mode: .off, requireCredentialsForServe: false, password: ""),
+                    connectionMode: .local)
+            }
+        }
+        let gateway = saved.root?["gateway"] as? [String: Any]
 
-        #expect(messages.statusMessage == nil)
-        #expect(messages.validationMessage == nil)
-        #expect(messages.shouldRecordSuccess == false)
-        #expect(messages.shouldRestartGateway == false)
+        #expect(outcome == .saved)
+        #expect((gateway?["tailscale"] as? [String: Any])?["mode"] as? String == "off")
+        #expect(gateway?["auth"] as? [String: String] == credentials)
+    }
+
+    @Test func `tailscale apply validates changed passwords before saving`() async {
+        let settings = GatewayTailscaleSettingsSnapshot(
+            mode: .funnel, requireCredentialsForServe: true, password: "  ")
+        var saveCount = 0
+        let outcome = await TailscaleIntegrationSection.applySettingsIfChanged(
+            currentSettings: settings,
+            lastAppliedSettings: nil)
+        { _ in
+            saveCount += 1
+            return .saved
+        }
+        #expect(outcome == .invalid("Password required for this mode."))
+        #expect(saveCount == 0)
     }
 }
 
 private actor TailscaleStatusLoader {
     private(set) var requestCount = 0
+    private(set) var requestWasCancelled = false
     private var requestStartedContinuations: [CheckedContinuation<Void, Never>] = []
     private var requestContinuation: CheckedContinuation<Void, Never>?
     private var shouldSuspendRequest = true
@@ -226,12 +276,13 @@ private actor TailscaleStatusLoader {
                 self.requestContinuation = continuation
             }
         }
+        self.requestWasCancelled = Task.isCancelled
         let data = try JSONEncoder().encode(
             TailscaleService.TailscaleAPIResponse(
-                status: "Running",
+                status: "Stopped",
                 deviceName: "april",
                 tailnetName: "tail7a0b9.ts.net",
-                iPv4: "100.66.5.88"))
+                iPv4: nil))
         let response = try #require(
             HTTPURLResponse(
                 url: url,
@@ -262,20 +313,7 @@ private actor TailscaleStatusCompletion {
     }
 }
 
-private actor TailscaleStatusJoinBarrier {
-    private var joined = false
-    private var continuation: CheckedContinuation<Void, Never>?
-
-    func signal() {
-        self.joined = true
-        self.continuation?.resume()
-        self.continuation = nil
-    }
-
-    func wait() async {
-        guard !self.joined else { return }
-        await withCheckedContinuation { continuation in
-            self.continuation = continuation
-        }
-    }
+@MainActor
+private final class SavedConfigRoot {
+    var root: [String: Any]?
 }

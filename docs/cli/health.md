@@ -1,5 +1,5 @@
 ---
-summary: "CLI reference for `openclaw health` (gateway health snapshot via RPC)"
+summary: "Check the health of the running Gateway with `openclaw health`"
 read_when:
   - You want to quickly check the running Gateway's health
 title: "Health"
@@ -7,39 +7,55 @@ title: "Health"
 
 # `openclaw health`
 
-Fetch a health snapshot from the running Gateway over WebSocket RPC (no direct channel sockets from the CLI).
-
-## Options
-
-| Flag             | Default | Description                                                                       |
-| ---------------- | ------- | --------------------------------------------------------------------------------- |
-| `--json`         | `false` | Print machine-readable JSON instead of text.                                      |
-| `--timeout <ms>` | `10000` | Connection timeout in milliseconds.                                               |
-| `--verbose`      | `false` | Forces a live probe and expands output across all configured accounts and agents. |
-| `--debug`        | `false` | Alias for `--verbose`.                                                            |
-
-Examples:
+Show the health of the running Gateway, its channels, and its plugins.
 
 ```bash
 openclaw health
-openclaw health --json
-openclaw health --timeout 2500
 openclaw health --verbose
-openclaw health --debug
+openclaw health --json
 ```
+
+## Options
+
+| Flag             | Default | Description                                                                            |
+| ---------------- | ------- | -------------------------------------------------------------------------------------- |
+| `--json`         | `false` | Print JSON instead of text.                                                            |
+| `--timeout <ms>` | `60000` | Connection timeout in milliseconds.                                                    |
+| `--verbose`      | `false` | Check every channel account now and show all accounts, agents, and connection details. |
+| `--debug`        | `false` | Same as `--verbose`.                                                                   |
 
 ## Behavior
 
-- Without `--verbose`, the Gateway can return a cached snapshot (fresh for up to 60 seconds and unchanged from live channel runtime state) and refresh it in the background for the next caller.
-- `--verbose` forces a live probe (per-channel account probes), prints Gateway connection details, and expands human-readable output across all configured accounts and agents instead of just the default agent.
-- `--json` always returns the full snapshot: channels, per-account probes, plugin load state, context-engine quarantine state, model-pricing cache state, event-loop health, delivery-queue warnings, and per-agent session stores.
-- Session ages in text and JSON use the Gateway's clock.
-- Top-level `ok: true` means the health RPC succeeded and the Gateway produced a snapshot. Queue warnings do not change it to `false`.
-- When outbound or session deliveries, or inbound channel events, are dead-lettered, text output reports their counts and oldest failure age. Inbound counts are grouped by channel account; inspect or recover individual events with [`openclaw channels dead-letters`](/cli/channels#inbound-dead-letters).
-- Optional `deliveryQueues.ingressPressure` summarizes durable inbound lanes that may be blocking later events. It is grouped by channel account and never exposes event, lane, payload, error, owner, token, session, or target identifiers. See [Gateway health](/gateway/health#queue-warnings) for the exact qualification and counting semantics.
+Without `--verbose`, the command shows the latest completed check for the default
+agent's accounts, not a new one.
+
+- A stopped channel shows its startup error when there is one. A disabled account
+  shows `disabled`.
+- Text output lists up to 20 plugin problems.
+- A **delivery queue warning** counts messages that could not be sent or processed.
+  Its age is that of the oldest failure. To inspect or retry incoming messages, use
+  [`openclaw channels dead-letters`](/cli/channels#inbound-dead-letters).
+- **Delivery history** counts old failures that will not be retried. It is not a
+  warning.
+- If the config cannot be read, the command names the file and the error.
+
+If the Gateway is still starting when the timeout ends, the command does not fail.
+JSON then contains `{ "status": "starting", "startupPhase": "…" }`.
+
+## JSON output
+
+`--json` returns channels, per-account checks, plugins, event-loop health, delivery
+queue warnings, and session stores for each agent.
+
+| Field                            | Meaning                                                                                                        |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `ok`                             | The request succeeded. It does not mean that everything is healthy.                                            |
+| `coreReady`                      | The Gateway is ready now.                                                                                      |
+| `ts`                             | When the check ran. `0` means that the first check has not finished.                                           |
+| `deliveryQueues.ingressPressure` | Channel accounts whose incoming messages may be held up. See [Gateway health](/gateway/health#queue-warnings). |
 
 ## Related
 
 - [CLI reference](/cli)
-- [`openclaw status`](/cli/status) — local diagnosis and channel probes without a full health snapshot
+- [`openclaw status`](/cli/status) — local diagnosis and channel checks without a full health snapshot
 - [Gateway health](/gateway/health)

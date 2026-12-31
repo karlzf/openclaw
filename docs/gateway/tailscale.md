@@ -6,23 +6,21 @@ read_when:
 title: "Tailscale"
 ---
 
-OpenClaw can auto-configure Tailscale **Serve** (tailnet) or **Funnel** (public) for the Gateway dashboard and WebSocket port. This keeps the gateway bound to loopback while Tailscale provides HTTPS, routing, and (for Serve) identity headers.
+OpenClaw can set up Tailscale **Serve** (your tailnet only) or **Funnel** (public) for the Control UI and WebSocket. The Gateway stays on loopback, and Tailscale provides HTTPS.
 
 <Note>
-Looking for the step-by-step setup? See [Give your Gateway a stable HTTPS URL](/gateway/stable-https-url).
+For step-by-step setup, see [Give your Gateway a stable HTTPS URL](/gateway/stable-https-url).
 </Note>
 
 ## Modes
 
-`gateway.tailscale.mode`:
+| `gateway.tailscale.mode` | Behavior                                                                               |
+| ------------------------ | -------------------------------------------------------------------------------------- |
+| `serve`                  | HTTPS on your tailnet only.                                                            |
+| `funnel`                 | Public HTTPS. Requires `gateway.auth.mode: "password"`, or the Gateway does not start. |
+| `off` (default)          | OpenClaw does not manage Tailscale.                                                    |
 
-| Mode            | Behavior                                                                    |
-| --------------- | --------------------------------------------------------------------------- |
-| `serve`         | Tailnet-only Serve via `tailscale serve`. The gateway stays on `127.0.0.1`. |
-| `funnel`        | Public HTTPS via `tailscale funnel`. Requires a shared password.            |
-| `off` (default) | No Tailscale automation.                                                    |
-
-Status and audit output use **Tailscale exposure** for this OpenClaw Serve/Funnel mode. `off` means OpenClaw is not managing Serve or Funnel; it does not mean the local Tailscale daemon is stopped or logged out.
+`openclaw status` shows this setting as **Tailscale exposure**. It does not show whether Tailscale itself is running.
 
 ## Config examples
 
@@ -37,11 +35,13 @@ Status and audit output use **Tailscale exposure** for this OpenClaw Serve/Funne
 }
 ```
 
-Open: `https://<magicdns>/` (or your configured `gateway.controlUi.basePath`)
+Open `https://<magicdns>/`, or your configured `gateway.controlUi.basePath`.
+
+Serve also uses a second HTTPS port for isolated widgets, such as canvas documents and MCP Apps. The port is `mcp.apps.sandboxPort`, by default the Gateway port plus one. Allow it in your tailnet policy too. If another service uses that port, widgets show an error with a **Retry** button while the main UI works. Choose a free port, or set `mcp.apps.sandboxOrigin` to your own URL, then restart.
 
 ### Tailnet-only (bind to Tailnet IP)
 
-Use this to have the gateway listen directly on the Tailnet IP, with no Serve/Funnel:
+The Gateway listens directly on the tailnet IP, without HTTPS:
 
 ```json5
 {
@@ -52,15 +52,9 @@ Use this to have the gateway listen directly on the Tailnet IP, with no Serve/Fu
 }
 ```
 
-Connect a native or CLI client from another Tailnet device:
+Connect from another tailnet device with `ws://<tailscale-ip>:18789`. The browser Control UI works too, but plain HTTP does not encrypt the page or your token. Prefer Serve. See [Insecure HTTP](/web/control-ui/connect-and-pair#insecure-http).
 
-- WebSocket: `ws://<tailscale-ip>:18789`
-
-Do not use the direct plain-HTTP address for the browser Control UI. Remote plain HTTP cannot create browser device identity, and token/password auth does not replace it. Use Tailscale Serve for the Control UI.
-
-<Note>
-When a bindable Tailnet IPv4 is present, the Gateway also requires `http://127.0.0.1:18789` for authenticated same-host clients. If no Tailnet address is available at startup, it falls back to loopback only; restart after Tailscale becomes available to add direct Tailnet access. Neither path adds LAN or public exposure.
-</Note>
+The Gateway also listens on `127.0.0.1:18789`. If Tailscale is not connected at startup, it listens there only; restart it once Tailscale is up.
 
 ### Public internet (Funnel + shared password)
 
@@ -74,12 +68,7 @@ When a bindable Tailnet IPv4 is present, the Gateway also requires `http://127.0
 }
 ```
 
-Prefer `OPENCLAW_GATEWAY_PASSWORD` over committing a password to disk.
-
-The Funnel URL also remains usable from devices inside the tailnet. Tailscale marks public
-requests as Funnel traffic but sends tailnet peers through its Serve identity path instead;
-OpenClaw recognizes both paths on its dedicated listener and still requires the configured
-Funnel password.
+Prefer `OPENCLAW_GATEWAY_PASSWORD` to a password in config. Devices on your tailnet can use the Funnel URL too, with the same password.
 
 ## CLI examples
 
@@ -92,59 +81,106 @@ openclaw gateway --tailscale funnel --auth password
 
 `gateway.auth.mode` controls the handshake:
 
-| Mode                                                   | Use case                                                                            |
-| ------------------------------------------------------ | ----------------------------------------------------------------------------------- |
-| `none`                                                 | Private ingress only                                                                |
-| `token` (default when `OPENCLAW_GATEWAY_TOKEN` is set) | Shared token                                                                        |
-| `password`                                             | Shared secret via `OPENCLAW_GATEWAY_PASSWORD` or config                             |
-| `trusted-proxy`                                        | Identity-aware reverse proxy; see [Trusted Proxy Auth](/gateway/trusted-proxy-auth) |
+| Mode              | Use case                                                                            |
+| ----------------- | ----------------------------------------------------------------------------------- |
+| `none`            | Private ingress only                                                                |
+| `token` (default) | Shared token via `OPENCLAW_GATEWAY_TOKEN` or config                                 |
+| `password`        | Shared secret via `OPENCLAW_GATEWAY_PASSWORD` or config                             |
+| `trusted-proxy`   | Identity-aware reverse proxy; see [Trusted Proxy Auth](/gateway/trusted-proxy-auth) |
+
+If `gateway.auth.mode` is unset, a configured password selects password mode; otherwise token is used. If both a token and a password are configured, set the mode explicitly.
+
+If token mode has no token, a loopback Gateway creates one for that run only. `openclaw qr` cannot use it, so set a token or password first. See [QR auth resolution](/cli/qr).
 
 ### Tailscale identity headers (Serve only)
 
-When `tailscale.mode: "serve"` and `gateway.auth.allowTailscale` is `true`, Control UI/WebSocket auth can use Tailscale identity headers (`tailscale-user-login`) instead of a token/password. OpenClaw verifies the header by resolving the request's `x-forwarded-for` address via the local Tailscale daemon (`tailscale whois`) and matching it to the header login before accepting it. A request only qualifies when it reaches OpenClaw's dedicated managed-Tailscale listener with Tailscale's `x-forwarded-for`, `x-forwarded-proto`, and `x-forwarded-host` headers. Those headers never establish managed Serve provenance or tokenless auth on the ordinary Gateway listener.
+With `tailscale.mode: "serve"` and `gateway.auth.allowTailscale: true`, people on your tailnet can open the Control UI without a token or password. OpenClaw checks the `tailscale-user-login` header against `tailscale whois`. This is on by default with token auth.
 
-This tokenless flow assumes the gateway host is trusted. If untrusted local code may run on the same host, set `gateway.auth.allowTailscale: false` and require token/password auth instead.
+It covers:
 
-Scope of the bypass:
+- The Control UI WebSocket, profile pictures, and [your own background, theme art and installed plugin, tool and provider icons](/gateway/protocol/auth).
+- Browser sessions with a device identity, which skip the pairing step.
+- Native apps with a paired device token. [Operator roles](/gateway/operator-scopes) apply to that person.
 
-- Applies to the Control UI WebSocket auth surface and read-only `GET`/`HEAD` requests for Control UI profile avatars. Other HTTP API endpoints (`/v1/*`, `/tools/invoke`, `/api/channels/*`, etc.) never use Tailscale identity-header auth; they always follow the gateway's normal HTTP auth mode.
-- For Control UI operator sessions that already carry browser device identity, a verified Tailscale identity skips the bootstrap-token/QR pairing round trip.
-- It does not bypass device identity itself: device-less clients are still rejected, and node-role connections still go through normal pairing and auth checks.
+It does not cover HTTP API endpoints (`/v1/*`, `/tools/invoke`, `/api/channels/*`), node connections, or clients without a device identity.
+
+<Warning>
+This trusts every process on the Gateway host. If untrusted code may run there, set `gateway.auth.allowTailscale: false`.
+</Warning>
 
 ### Externally managed Serve and Funnel
 
-You can point a native Tailscale Serve or Funnel route at the ordinary Gateway listener when another service owns the route. Configure the route's immediate source narrowly in `gateway.trustedProxies`, and ensure it overwrites or safely rebuilds `X-Forwarded-For`. OpenClaw then treats the request as generic `trusted-proxy` ingress, uses the forwarded client address for rate limits, and applies the configured gateway auth mode normally. Because Funnel is public, Gateway-protected routes reject externally managed Funnel ingress when `gateway.auth.mode` is `none`; configure token, password, or trusted-proxy authentication. The aggregate health, readiness, and startup probes retain their existing unauthenticated responses, without exposing detailed readiness or startup data. See [Health and readiness](/gateway/health).
+You can run your own Serve or Funnel route to the normal Gateway port. OpenClaw treats it like any reverse proxy:
 
-This compatibility path does not grant managed Tailscale semantics: `gateway.auth.allowTailscale` cannot provide tokenless auth, OpenClaw does not call `tailscale whois`, and it does not own or clean up the external route. Without an explicitly trusted source and a valid non-loopback forwarded client address, Gateway-authenticated routes fail with `proxy_attribution_required`. If the proxy connects over loopback, adding `127.0.0.1` to `trustedProxies` explicitly trusts same-host processes to supply proxy attribution; keep token or password auth enabled unless every process on the host belongs to the same trust boundary.
+- Add the address the route connects from to `gateway.trustedProxies`, and check that it overwrites `X-Forwarded-For`. Without this, requests fail with `proxy_attribution_required`.
+- Use token, password, or trusted-proxy auth. Tailscale sign-in without a token does not work here. With auth mode `none`, requests from Funnel are rejected.
+- Trusting `127.0.0.1` also trusts every process on the host, so keep auth on.
+- OpenClaw does not create or remove the route.
 
-## Notes
+<a id="notes" />
 
-- Tailscale Serve/Funnel requires the `tailscale` CLI installed and logged in.
-- `tailscale.mode: "funnel"` refuses to start unless auth mode is `password`, to avoid public exposure.
-- OpenClaw holds Serve/Funnel as a foreground Tailscale claim. Gateway startup succeeds only after the claim is active, and stopping or losing the Gateway releases it automatically.
-- With managed ingress enabled, startup adopts a predecessor HTTPS root route on its managed port when the target is exactly `http://127.0.0.1:<configured-gateway-port>` or the equivalent `localhost` URL (with an optional trailing slash), replaces it with the dedicated managed listener, and logs the adoption. Routes to other targets, or roots sharing their port with other handlers or hostnames, remain untouched; startup reports the conflicting HTTPS port and scoped cleanup command, while Doctor leaves externally managed configuration unchanged and names the inspected port in its recovery guidance.
-- Named Tailscale Services are not supported by managed ingress because Tailscale requires them to run as persistent background routes. Existing `gateway.tailscale.serviceName` installs must run `openclaw doctor --fix`; Doctor disables managed ingress and removes the key. Inspect the retained Service route, clear it with `tailscale serve clear <service-name>`, then enable device Serve with `gateway.tailscale.mode: "serve"` if desired.
-- Older releases could advertise an externally configured default HTTPS Serve route that targeted a `gateway.bind: "lan"` listener. That route does not automatically gain trusted ingress provenance. Run `openclaw doctor` to inspect it; Doctor leaves the configuration unchanged because it cannot prove who owns the route. If you confirm the route belongs to the current Tailscale hostname and is stale from an older OpenClaw release, remove only its root handler with `tailscale serve --yes --https=443 --set-path=/ off` or `tailscale funnel --yes --https=443 --set-path=/ off`, then configure `gateway.bind: "loopback"` plus `gateway.tailscale.mode: "serve"` manually and restart the Gateway. If another service must retain ownership, leave managed Tailscale ingress off and use the explicit `trustedProxies` compatibility path above.
-- `gateway.tailscale.preserveFunnel: true` is a deprecated migration guard. It detects an externally configured `tailscale funnel` route before reapplying Serve. If that route still targets the ordinary Gateway listener, OpenClaw leaves it unchanged and warns because the route is not managed ingress. Gateway-authenticated routes work only through the explicit `trustedProxies` compatibility path above and continue to require the configured auth; plugin-authenticated webhook routes such as Google Chat and SMS keep using their own signature/auth checks. To migrate, first configure a durable `gateway.auth.password` (prefer a SecretRef) or `OPENCLAW_GATEWAY_PASSWORD`, set `gateway.auth.mode` to `password`, run `openclaw config set gateway.tailscale.mode funnel`, then `openclaw config unset gateway.tailscale.preserveFunnel`.
-- `gateway.bind: "tailnet"` uses a direct Tailnet bind (no HTTPS, no Serve/Funnel) plus required local `127.0.0.1` when a Tailnet IPv4 is available; otherwise it falls back to loopback only.
-- `gateway.bind: "auto"` prefers loopback; use `tailnet` to limit network exposure to the Tailnet while retaining same-host loopback access.
-- Serve/Funnel only expose the **Gateway control UI + WS**. Nodes connect over the same Gateway WS endpoint, so Serve works for node access too.
+## Tailscale prerequisites and limits
 
-### Tailscale prerequisites and limits
+- The `tailscale` CLI must be installed and logged in on the Gateway host.
+- Serve needs HTTPS enabled for your tailnet.
+- Funnel needs Tailscale 1.38.3 or newer, MagicDNS, HTTPS, and the funnel node attribute. It supports ports `443`, `8443`, and `10000` only. On macOS it needs the open-source Tailscale app.
+- [Portals](/gateway/portals#managed-private-tailscale-serve) use their own Serve ports and are never public. Allow those ports in your tailnet policy.
+- Named Tailscale Services are not supported. If you set `gateway.tailscale.serviceName`, run `openclaw doctor --fix`, clear the route with `tailscale serve clear <service-name>`, then set `gateway.tailscale.mode: "serve"`.
 
-- Serve requires HTTPS enabled for your tailnet; the CLI prompts if it is missing.
-- Tailnet Serve traffic injects Tailscale identity headers. Public Funnel traffic uses a Funnel
-  marker instead, while tailnet access to the same Funnel URL follows the Serve identity path.
-- OpenClaw-managed Serve/Funnel proxy to a dedicated `127.0.0.1:<ephemeral-port>` listener while ordinary local clients keep the configured Gateway port. Startup fails closed rather than sharing listener provenance, and the foreground claim releases the route when its Gateway owner disappears.
-- Funnel requires Tailscale v1.38.3+, MagicDNS, HTTPS enabled, and a funnel node attribute.
-- Funnel only supports ports `443`, `8443`, and `10000` over TLS.
-- Funnel on macOS requires the open-source Tailscale app variant.
+## Troubleshooting
+
+Run `openclaw doctor` first. It reports when Tailscale is stopped, logged out, or waiting for approval, and tells you what to do.
+
+| Symptom                                                         | Fix                                                                                                              |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Gateway does not start and Tailscale is `Stopped` or logged out | Connect Tailscale, then start the Gateway. At boot, the Gateway waits up to 90 seconds for Tailscale to connect. |
+| Gateway runs, but warns that Serve is not enabled               | Enable Serve for your tailnet, then restart the Gateway. Local access works meanwhile.                           |
+| Permission or `sudo` error                                      | Run `sudo tailscale set --operator=$USER` as the Gateway's user.                                                 |
+| `must be root` even for an operator                             | Another Serve route points to a file or socket. Find it with `tailscale serve status --json`.                    |
+| HTTPS port is in use                                            | See [Free an occupied HTTPS port](#free-an-occupied-https-port).                                                 |
+| Portals are unavailable                                         | Check `tailscale status --json` on the Gateway host, fix the error, and restart the Gateway.                     |
+
+If Tailscale restarts, OpenClaw reconnects the route by itself.
+
+<a id="recover-an-orphaned-foreground-claim" />
+
+### Free an occupied HTTPS port
+
+OpenClaw does not replace a route it did not create. Run `tailscale serve status --json` to see what uses the port.
+
+**A background route** stays after its program stops. If it is an old OpenClaw route, remove it:
+
+```bash
+tailscale serve --yes --https=443 --set-path=/ off
+# or, for Funnel
+tailscale funnel --yes --https=443 --set-path=/ off
+```
+
+**A foreground route** appears under `Foreground` and belongs to a running process. On macOS or Linux:
+
+1. Find the process with `ps -axo pid,ppid,args | grep '[t]ailscale'`.
+2. Confirm that it created that route. Do not stop another application's process.
+3. Stop it with `kill -TERM <confirmed-pid>`, or with `sudo` for a root process.
+
+Then set `gateway.bind: "loopback"` and `gateway.tailscale.mode: "serve"`, and restart the Gateway.
+
+### Migrate from `preserveFunnel`
+
+`gateway.tailscale.preserveFunnel: true` is deprecated. It leaves an existing Funnel route unchanged, and that route then works only as an [externally managed route](#externally-managed-serve-and-funnel). To switch to a managed Funnel:
+
+1. Set `OPENCLAW_GATEWAY_PASSWORD` or `gateway.auth.password`, and set `gateway.auth.mode` to `password`.
+2. Run:
+
+   ```bash
+   openclaw config set gateway.tailscale.mode funnel
+   openclaw config unset gateway.tailscale.preserveFunnel
+   ```
+
+3. Restart the Gateway.
 
 ## Browser control (remote Gateway + local browser)
 
-To run the Gateway on one machine but drive a browser on another, run a **node host** on the browser machine and keep both on the same tailnet. The Gateway proxies browser actions to the node; no separate control server or Serve URL is needed.
-
-Avoid Funnel for browser control; treat node pairing like operator access.
+To control a browser on another machine, run a [node host](/tools/browser/remote) there and keep both machines on the same tailnet. You do not need a second Serve URL. Do not use Funnel for browser control, and treat node pairing like operator access.
 
 ## Learn more
 

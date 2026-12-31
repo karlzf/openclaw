@@ -1,33 +1,92 @@
 ---
-summary: "Broadcast a WhatsApp message to multiple agents"
+summary: "Run bounded agent group threads across messaging channels"
 read_when:
   - Configuring broadcast groups
-  - Debugging multi-agent replies in WhatsApp
+  - Configuring bounded agent group threads
+  - Debugging multi-agent replies across channels
 status: experimental
 title: "Broadcast groups"
 sidebarTitle: "Broadcast groups"
 ---
 
 <Note>
-**Status:** Experimental. Added in 2026.1.9. WhatsApp (web channel) only.
+**Status:** Experimental. Legacy WhatsApp broadcast arrays remain supported.
 </Note>
 
-## Overview
+<a id="overview" />
+<a id="use-cases" />
 
-Broadcast groups run **multiple agents** on the same inbound message. Each agent processes the message in its own isolated session and posts its own reply, so one WhatsApp number can host a team of specialized agents in a single group chat or DM.
-
-Broadcast groups are evaluated after channel allowlists and group activation rules. In WhatsApp groups, broadcasts happen when OpenClaw would normally reply (for example: on mention, depending on your group settings). They only change **which agents run**, never whether a message is eligible for processing.
-
-The live WhatsApp QA lane includes `whatsapp-broadcast-group-fanout`, which verifies that one mentioned group message can produce distinct visible replies from two configured agents.
+Agent group threads run **multiple agents** on the same inbound message, using the top-level `broadcast` config. Each agent runs in its own session. Use them for a review team where each agent covers one angle, or a support agent paired with a QA reviewer.
 
 ## Configuration
 
+### Agent group threads
+
+Use a key in the form `"<channel>:<peerId>"`, such as
+`"discord:123456789"`, `"slack:C0123"`, `"telegram:-100123"`, or
+`"whatsapp:1203@g.us"`. The value can be an agent ID array or a strict object:
+
+```json5
+{
+  agents: {
+    ownership: "explicit",
+    entries: {
+      reviewer: {
+        name: "Reviewer",
+        groupChat: { mentionPatterns: ["@reviewer\\b"] },
+      },
+      writer: {
+        name: "Writer",
+        groupChat: { mentionPatterns: ["@writer\\b"] },
+      },
+    },
+  },
+  bindings: [{ agentId: "reviewer", match: { channel: "telegram" } }],
+  broadcast: {
+    "telegram:-100123": {
+      agents: ["reviewer", "writer"],
+      mentionGating: true,
+      maxRounds: 2,
+      maxTurns: 4,
+    },
+  },
+}
+```
+
+The ordinary channel route still needs an agent; here the binding selects Reviewer. Once the channel config allows the room, `@reviewer @writer Review this draft` starts both participants, and `@writer` starts only Writer.
+
+<a id="fields" />
+
+| Object field    | Default         | Contract                                                                       |
+| --------------- | --------------- | ------------------------------------------------------------------------------ |
+| `agents`        | Required        | Configured agent IDs; at most 16 participants.                                 |
+| `mentionGating` | `true`          | Select explicitly mentioned participants; if none match, select all.           |
+| `maxRounds`     | `1`             | Integer from 1 to 4, including the initial round.                              |
+| `maxTurns`      | `agents.length` | Integer from 1 to 32; total participant turns started for one inbound message. |
+
+Unknown object fields and unknown agent IDs are rejected. A qualified array such as `"slack:C0123": ["reviewer", "writer"]` uses these defaults. To let every agent run twice, set `maxRounds: 2` and `maxTurns` to twice the participant count.
+
+`maxTurns` counts agent runs, including failed runs and runs that pass. If it is smaller than the participant count, configured order decides who starts. It does not cap physical messages: one turn can send several.
+
+Telegram, Discord, and Slack disable preview and progress drafts for qualified group threads. Final replies, block replies, and message-tool sends still work.
+
+### Mention selection
+
+Only explicit `@`-style matches in the current message select a participant; a name in prose or a bare emoji does not. Patterns resolve from the agent’s `groupChat.mentionPatterns`, then `messages.groupChat.mentionPatterns`, then identity-derived patterns. Give participants distinct patterns.
+
+`mentionGating: false` selects all participants. It does not turn off the channel’s `requireMention` policy, sender allowlists, or command authorization. On Discord, Slack, and Telegram, mentioning any configured participant satisfies the room’s mention gate.
+
+### Bounded follow-up rounds
+
+In a follow-up round, eligible participants are those that gave a final reply in the previous round or were named in a sibling’s final reply. Each receives a digest of sibling finals (4,000 characters per participant, 16,000 combined) and should reply only with something new, otherwise `NO_REPLY`. The thread ends when all pass, a limit is reached, or it is canceled.
+
+### Participant labels
+
+When a qualified entry configures more than one participant, Discord, Slack, and Telegram replies begin with the participant name in bold. WhatsApp replies are not labeled.
+
 ### Basic setup
 
-Add a top-level `broadcast` section (next to `bindings`). Keys are WhatsApp peer ids, values are arrays of agent ids:
-
-- group chats: group JID (e.g. `120363403215116621@g.us`)
-- DMs: sender E.164 phone number (e.g. `+15551234567`)
+Legacy WhatsApp entries use an unqualified peer ID as the key (a group JID such as `120363403215116621@g.us`, or an E.164 number such as `+15551234567` for DMs) and an array of agent IDs:
 
 ```json
 {
@@ -37,39 +96,39 @@ Add a top-level `broadcast` section (next to `bindings`). Keys are WhatsApp peer
 }
 ```
 
-**Result:** when OpenClaw would reply in this chat, it runs all three agents.
+Every listed agent processes one turn, with no participant selection or follow-up rounds. A qualified WhatsApp key takes precedence over an unqualified key for the same peer. Unqualified object entries are not supported.
 
-Every listed agent id must exist in `agents.entries`: config validation reports unknown ids, and the runtime skips them with a `Broadcast agent <id> not found in agents.entries; skipping` warning.
+Deleting an agent removes it from broadcast entries. Run `openclaw doctor --fix` to migrate a legacy `agents.list` roster to `agents.entries`.
 
 ### Processing strategy
 
-`broadcast.strategy` sets how agents process the message:
+`broadcast.strategy` sets how agents process each round:
 
 | Strategy             | Behavior                                                              |
 | -------------------- | --------------------------------------------------------------------- |
 | `parallel` (default) | All agents process simultaneously; replies arrive in any order.       |
 | `sequential`         | Agents process in array order; each waits for the previous to finish. |
 
-```json
-{
-  "broadcast": {
-    "strategy": "sequential",
-    "120363403215116621@g.us": ["alfred", "baerbel"]
-  }
-}
-```
+Sequential agents do not see earlier replies from the same round.
+
+<a id="examples" />
 
 ### Complete example
 
 ```json
 {
   "agents": {
+    "ownership": "explicit",
+    "defaults": {
+      "authInheritance": { "agentId": "code-reviewer" },
+      "systemAgent": { "agentId": "code-reviewer" }
+    },
     "entries": {
       "code-reviewer": {
-        "default": true,
         "name": "Code Reviewer",
         "workspace": "/path/to/code-reviewer",
-        "sandbox": { "mode": "all" }
+        "sandbox": { "mode": "all" },
+        "tools": { "allow": ["read", "exec"] }
       },
       "security-auditor": {
         "name": "Security Auditor",
@@ -83,176 +142,66 @@ Every listed agent id must exist in `agents.entries`: config validation reports 
       }
     }
   },
+  "bindings": [
+    { "agentId": "code-reviewer", "match": { "channel": "whatsapp", "accountId": "*" } }
+  ],
+  "talk": { "agentId": "code-reviewer" },
   "broadcast": {
     "strategy": "parallel",
-    "120363403215116621@g.us": ["code-reviewer", "security-auditor", "docs-generator"],
-    "120363424282127706@g.us": ["support-en", "support-de"],
-    "+15555550123": ["assistant", "logger"]
+    "120363403215116621@g.us": ["code-reviewer", "security-auditor", "docs-generator"]
   }
 }
+```
+
+<a id="best-practices" />
+
+Give each agent one clear responsibility and only the tools it needs. Keep groups to a handful of agents, and use faster models for simple ones.
+
+### Config schema
+
+<a id="api-reference" />
+
+```typescript
+type BroadcastGroupConfig = {
+  agents: string[];
+  mentionGating?: boolean;
+  maxRounds?: number;
+  maxTurns?: number;
+};
+
+type BroadcastConfig = {
+  strategy?: "parallel" | "sequential";
+  [key: string]: string[] | BroadcastGroupConfig | "parallel" | "sequential" | undefined;
+};
 ```
 
 ## How it works
 
-### Message flow
+<a id="message-flow" />
+<a id="compatibility" />
+<a id="providers" />
+<a id="routing" />
 
-<Steps>
-  <Step title="Incoming message arrives">
-    A WhatsApp group or DM message arrives.
-  </Step>
-  <Step title="Route and admission">
-    OpenClaw applies channel allowlists, group activation rules, and configured ACP binding ownership.
-  </Step>
-  <Step title="Broadcast check">
-    If no configured ACP binding owns the route, OpenClaw checks whether the peer ID is in `broadcast`.
-  </Step>
-  <Step title="If broadcast applies">
-    - All listed agents process the message.
-    - Each agent has its own session key and isolated context.
-    - Agents process in parallel (default) or sequentially.
-    - Audio attachments are transcribed once before fan-out, so agents share one transcript instead of making separate STT calls.
+1. Channel allowlists, group activation rules, and command authorization apply first.
+2. If a configured ACP binding (`bindings[].type="acp"`) matches, only that ACP session runs. ACP bindings are exclusive.
+3. Otherwise OpenClaw checks the qualified channel/peer key, then the legacy WhatsApp key. A match takes priority over ordinary route bindings.
+4. If no broadcast entry matches, the ordinary route runs.
 
-  </Step>
-  <Step title="If broadcast does not apply">
-    OpenClaw dispatches the ordinary route or the configured ACP session route selected during routing.
-  </Step>
-</Steps>
-
-<Note>
-Broadcast groups do not bypass channel allowlists or group activation rules (mentions/commands/etc). They only change _which agents run_ when a message is eligible for processing.
-</Note>
+WhatsApp audio attachments are transcribed once and shared by all agents. Agents fail independently: one agent's error is logged (`Broadcast agent <id> failed: ...`) and does not block the others.
 
 ### Session isolation
 
-Each agent in a broadcast group maintains completely separate:
+<a id="example-isolated-sessions" />
 
-- **Session keys** (`agent:alfred:whatsapp:group:120363...` vs `agent:baerbel:whatsapp:group:120363...`)
-- **Conversation history** (an agent does not see other agents' replies)
-- **Workspace** (separate sandboxes if configured)
-- **Tool access** (different allow/deny lists)
-- **Memory/context** (separate `IDENTITY.md`, `SOUL.md`, etc.)
+Each agent keeps its own session key (`agent:alfred:whatsapp:group:120363...` vs `agent:baerbel:whatsapp:group:120363...`), conversation history, workspace, sandbox, tool policy, and memory files such as `IDENTITY.md` and `SOUL.md`. Local media resolves with the responding participant's media roots.
 
-One exception is shared on purpose: the **group context buffer** (recent group messages used for context) is shared per peer, so all broadcast agents see the same context when triggered. It is cleared once after the fan-out completes.
-
-This allows each agent to have different personalities, models, skills, and tool access (for example read-only vs. read-write).
-
-### Example: isolated sessions
-
-In group `120363403215116621@g.us` with agents `["alfred", "baerbel"]`:
-
-<Tabs>
-  <Tab title="Alfred's context">
-    ```text
-    Session: agent:alfred:whatsapp:group:120363403215116621@g.us
-    History: [user message, alfred's previous responses]
-    Workspace: ~/openclaw-alfred/
-    Tools: read, write, exec
-    ```
-  </Tab>
-  <Tab title="Baerbel's context">
-    ```text
-    Session: agent:baerbel:whatsapp:group:120363403215116621@g.us
-    History: [user message, baerbel's previous responses]
-    Workspace: ~/openclaw-baerbel/
-    Tools: read only
-    ```
-  </Tab>
-</Tabs>
-
-## Use cases
-
-- **Specialized agent teams**: a dev group where `code-reviewer`, `security-auditor`, `test-generator`, and `docs-checker` each answer the same message from their own angle.
-- **Multi-language support**: one support chat with `support-en`, `support-de`, `support-es` responding in their languages.
-- **Quality assurance**: `support-agent` answers while `qa-agent` reviews and only responds when it finds issues.
-- **Task automation**: `task-tracker`, `time-logger`, and `report-generator` all consume the same status update.
-
-## Best practices
-
-<AccordionGroup>
-  <Accordion title="1. Keep agents focused">
-    Give each agent a single, clear responsibility (`formatter`, `linter`, `tester`) instead of one generic "dev-helper" agent.
-  </Accordion>
-  <Accordion title="2. Use descriptive ids and names">
-    ```json
-    {
-      "agents": {
-        "entries": {
-          "security-scanner": { "default": true, "name": "Security Scanner" },
-          "code-formatter": { "name": "Code Formatter" },
-          "test-generator": { "name": "Test Generator" }
-        }
-      }
-    }
-    ```
-  </Accordion>
-  <Accordion title="3. Configure different tool access">
-    ```json
-    {
-      "agents": {
-        "entries": {
-          "reviewer": {
-            "default": true,
-            "tools": { "allow": ["read", "exec"] }
-          },
-          "fixer": { "tools": { "allow": ["read", "write", "edit", "exec"] } }
-        }
-      }
-    }
-    ```
-
-    `reviewer` is read-only. `fixer` can read and write.
-
-  </Accordion>
-  <Accordion title="4. Monitor performance">
-    With many agents, prefer `"strategy": "parallel"` (default), keep broadcast groups to a handful of agents, and use faster models for simpler agents.
-  </Accordion>
-  <Accordion title="5. Failures stay isolated">
-    Agents fail independently. One agent's error is logged (`Broadcast agent <id> failed: ...`) and does not block the others.
-  </Accordion>
-</AccordionGroup>
-
-## Compatibility
-
-### Providers
-
-Broadcast groups are currently implemented for WhatsApp (web channel) only. Other channels ignore the `broadcast` config.
-
-### Routing
-
-Broadcast groups work alongside existing routing:
-
-```json
-{
-  "bindings": [
-    {
-      "match": { "channel": "whatsapp", "peer": { "kind": "group", "id": "GROUP_A" } },
-      "agentId": "alfred"
-    }
-  ],
-  "broadcast": {
-    "GROUP_B": ["agent1", "agent2"]
-  }
-}
-```
-
-- `GROUP_A`: only alfred responds (normal routing).
-- `GROUP_B`: agent1 AND agent2 respond (broadcast).
-
-<Note>
-**Precedence:** `broadcast` takes priority over ordinary route bindings. Configured ACP bindings (`bindings[].type="acp"`) are exclusive: when one matches, OpenClaw dispatches to the configured ACP session instead of fan-out broadcast.
-</Note>
+On WhatsApp, all agents see the same recent group messages.
 
 ## Troubleshooting
 
 <AccordionGroup>
   <Accordion title="Agents not responding">
-    **Check:**
-
-    1. Agent IDs exist in `agents.entries` (config validation rejects unknown ids).
-    2. Peer ID format is correct (group JID like `120363403215116621@g.us`, or E.164 like `+15551234567` for DMs).
-    3. The message passed normal gating (mention/activation rules still apply).
-
-    **Debug:**
+    Check that the agent IDs exist in `agents.entries`, the key matches the room, and the message passed mention and activation rules.
 
     ```bash
     openclaw logs --follow | grep -i broadcast
@@ -262,102 +211,18 @@ Broadcast groups work alongside existing routing:
 
   </Accordion>
   <Accordion title="Only one agent responding">
-    **Cause:** the peer ID might be in ordinary route bindings but not `broadcast`, or it might match an exclusive configured ACP binding.
-
-    **Fix:** add ordinary route-bound peers to the broadcast config, or remove/change the configured ACP binding if fan-out broadcast is desired.
-
+    A mention may have selected one participant, `maxTurns` may allow only one run, or the others may have passed. Also check that the peer is in `broadcast`, not only in a route binding, and that no ACP binding matches it.
   </Accordion>
   <Accordion title="Performance issues">
-    If slow with many agents: reduce the number of agents per group, use lighter models, and check sandbox startup time.
+    Reduce the number of agents per group, use lighter models, and check sandbox startup time.
   </Accordion>
 </AccordionGroup>
-
-## Examples
-
-<AccordionGroup>
-  <Accordion title="Example 1: Code review team">
-    ```json
-    {
-      "broadcast": {
-        "strategy": "parallel",
-        "120363403215116621@g.us": [
-          "code-formatter",
-          "security-scanner",
-          "test-coverage",
-          "docs-checker"
-        ]
-      },
-      "agents": {
-        "entries": {
-          "code-formatter": {
-            "default": true,
-            "workspace": "~/agents/formatter",
-            "tools": { "allow": ["read", "write"] }
-          },
-          "security-scanner": {
-            "workspace": "~/agents/security",
-            "tools": { "allow": ["read", "exec"] }
-          },
-          "test-coverage": {
-            "workspace": "~/agents/testing",
-            "tools": { "allow": ["read", "exec"] }
-          },
-          "docs-checker": { "workspace": "~/agents/docs", "tools": { "allow": ["read"] } }
-        }
-      }
-    }
-    ```
-
-    One code snippet in the group produces four replies: formatting fixes, a security finding, a coverage gap, and a docs nit.
-
-  </Accordion>
-  <Accordion title="Example 2: Multi-language pipeline">
-    ```json
-    {
-      "broadcast": {
-        "strategy": "sequential",
-        "+15555550123": ["detect-language", "translator-en", "translator-de"]
-      },
-      "agents": {
-        "entries": {
-          "detect-language": { "default": true, "workspace": "~/agents/lang-detect" },
-          "translator-en": { "workspace": "~/agents/translate-en" },
-          "translator-de": { "workspace": "~/agents/translate-de" }
-        }
-      }
-    }
-    ```
-  </Accordion>
-</AccordionGroup>
-
-## API reference
-
-### Config schema
-
-```typescript
-interface OpenClawConfig {
-  broadcast?: {
-    strategy?: "parallel" | "sequential";
-    [peerId: string]: string[];
-  };
-}
-```
-
-### Fields
-
-<ParamField path="strategy" type='"parallel" | "sequential"' default='"parallel"'>
-  How to process agents. `parallel` runs all agents simultaneously; `sequential` runs them in array order.
-</ParamField>
-<ParamField path="[peerId]" type="string[]">
-  WhatsApp group JID or E.164 phone number. Value is the array of agent IDs that should all process messages from that peer.
-</ParamField>
 
 ## Limitations
 
-1. **Max agents:** no hard limit, but many agents (10+) can be slow.
-2. **Shared context:** agents do not see each other's responses (by design).
-3. **Message ordering:** parallel responses may arrive in any order.
-4. **Rate limits:** all replies come from one WhatsApp account, so every agent's reply counts toward the same WhatsApp rate limits.
+- Follow-up digests contain sibling finals, not full sibling sessions or tool histories.
+- Participants share the channel account’s rate limits.
+- The Control UI has no team-thread session; each participant keeps its own session.
 
 ## Related
 

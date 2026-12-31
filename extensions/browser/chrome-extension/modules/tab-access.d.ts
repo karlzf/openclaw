@@ -35,23 +35,6 @@ export type TabAccessState = {
   tab: BrowserTabSnapshot | null;
 };
 
-export type TabAccessStorageArea = {
-  get(keys: string[]): Promise<Record<string, unknown>>;
-  set(values: Record<string, unknown>): Promise<void>;
-  remove(keys: string[]): Promise<void>;
-};
-
-export type TabAccessChromeApi = {
-  extension?: {
-    isAllowedFileSchemeAccess?: () => boolean | Promise<boolean>;
-  };
-  storage: { session: TabAccessStorageArea };
-  tabs: {
-    get(tabId: number): Promise<BrowserTabSnapshot>;
-    query(queryInfo: Record<string, unknown>): Promise<BrowserTabSnapshot[]>;
-  };
-};
-
 export type TabAccessPolicy = {
   initialize(initialMode?: TabAccessMode, initialEnabled?: boolean): Promise<void>;
   readonly mode: TabAccessMode;
@@ -62,7 +45,7 @@ export type TabAccessPolicy = {
   endTransition(): void;
   beginRevocation(tabId: number): symbol;
   endRevocation(token: symbol): void;
-  capture(tabId: number, method?: string): TabAccessEpoch;
+  capture(this: void, tabId: number, method?: string): TabAccessEpoch;
   epochIsCurrent(tabId: number, epoch: TabAccessEpoch): boolean;
   invalidateTab(tabId: number): void;
   retireTab(tabId: number): void;
@@ -83,6 +66,7 @@ export type TabAccessPolicy = {
     tabId: number,
     attachedEpoch: TabAccessEpoch | undefined,
     tab: BrowserTabSnapshot | undefined,
+    change: { url?: string; groupId?: number; status?: string },
   ): TabAccessEpoch | undefined;
   invalidateGroup(group?: TabGroupSnapshot, removed?: boolean): void;
   invalidateAll(): void;
@@ -97,8 +81,13 @@ export type TabAccessPolicy = {
     operation: CreatedTabOperation,
   ): Promise<void>;
   inspectTab(tabId: number, epoch?: TabAccessEpoch): Promise<TabAccessState>;
-  requireTab(tabId: number, epoch?: TabAccessEpoch): Promise<AccessibleBrowserTabSnapshot>;
-  requireTabAfterNavigation(
+  requireTab(
+    tabId: number,
+    epoch?: TabAccessEpoch,
+    afterNavigation?: boolean,
+  ): Promise<AccessibleBrowserTabSnapshot>;
+  requireInputReceipt(
+    this: void,
     tabId: number,
     epoch: TabAccessEpoch,
   ): Promise<AccessibleBrowserTabSnapshot>;
@@ -115,7 +104,5 @@ export type TabAccessPolicy = {
 };
 
 export function createTabAccessPolicy(options: {
-  chromeApi?: TabAccessChromeApi;
-  isSelectedTab(tab: BrowserTabSnapshot): boolean | Promise<boolean>;
   getGroupColor?(): Promise<string>;
 }): TabAccessPolicy;

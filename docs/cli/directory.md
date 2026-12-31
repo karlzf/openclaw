@@ -8,34 +8,26 @@ title: "Directory"
 
 # `openclaw directory`
 
-Directory lookups for channels that support them: contacts/peers, groups, and "me" (self).
-
-Results are meant to be pasted into other commands, especially `openclaw message send --target ...`.
-
-## Common flags
-
-- `--channel <name>`: channel id/alias (required when multiple channels are configured; auto-selected when only one is configured)
-- `--account <id>`: account id (default: channel default)
-- `--json`: output JSON
-
-Default output renders IDs and names in a table. Empty list results name the channel and account
-that were queried; JSON list output uses an empty array (`[]`). Failures exit nonzero and use the
-canonical `{ "ok": false, "error": { "type": "cli_error", "message": "..." } }` envelope in
-JSON mode.
-
-## Notes
-
-- For many channels, results are config-backed (allowlists / configured groups) rather than a live provider directory.
-- Before a live lookup, OpenClaw resolves configured SecretRefs only for the selected channel and account. Resolved credentials remain runtime-only; plugin installation and auto-enable writes preserve the authored references without persisting runtime defaults.
-- WhatsApp group listing is live. Gateway lookups reuse its owned connection; a standalone command opens the linked session only when no other process owns that account and otherwise reports that live groups are unavailable.
-- An already-installed channel plugin can lack directory support. In that case the command reports the unsupported operation; it does not try to reinstall or upgrade the plugin to add support.
-
-## Using results with `message send`
+Look up the IDs of contacts, groups, and your own account on a channel. Use them in commands such as `openclaw message send --target ...`.
 
 ```bash
 openclaw directory peers list --channel slack --query "U0"
 openclaw message send --channel slack --target user:U012ABCDEF --message "hello"
 ```
+
+## Common flags
+
+| Flag               | Description                                                                                                                           |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `--channel <name>` | Channel ID, such as `googlechat`. Required when several channels are configured. List IDs with `openclaw channels list --all --json`. |
+| `--account <id>`   | Channel account. Default: the channel's default account.                                                                              |
+| `--query <text>`   | For `peers list` and `groups list`: filter the results.                                                                               |
+| `--limit <n>`      | Maximum number of peers, groups, or members.                                                                                          |
+| `--json`           | Output JSON.                                                                                                                          |
+
+An empty value for `--channel` or `--account` is an error. In scripts, leave the flag out if you have no value.
+
+Many channels list only the contacts and groups in your config, not everyone on the service. Live WhatsApp groups need the running Gateway, or no other process using that account.
 
 ## ID formats by channel
 
@@ -50,38 +42,6 @@ openclaw message send --channel slack --target user:U012ABCDEF --message "hello"
 | Microsoft Teams (plugin)            | `user:<id>` and `conversation:<id>`                                                                                         |
 | Zalo (plugin)                       | User id (Bot API)                                                                                                           |
 | Zalo Personal / `zalouser` (plugin) | Thread id (DM/group), from `zca` (`me`, `friend list`, `group list`)                                                        |
-
-## Self ("me")
-
-```bash
-openclaw directory self --channel zalouser
-```
-
-A channel may legitimately return no self identity. This is a successful empty result (exit code
-`0`), not a failed lookup. Channels without a self resolver report that the channel does not expose
-a self identity, without suggesting account troubleshooting:
-
-```json
-{
-  "status": "unavailable",
-  "channel": "telegram",
-  "accountId": "default",
-  "reason": "self-identity-unsupported"
-}
-```
-
-When a channel implements self lookup but returns no identity, the text output names the channel and
-account and suggests checking its configuration and authentication. JSON callers can distinguish
-that case by its reason:
-
-```json
-{
-  "status": "unavailable",
-  "channel": "msteams",
-  "accountId": "default",
-  "reason": "plugin-returned-no-self-identity"
-}
-```
 
 ## Peers (contacts/users)
 
@@ -98,6 +58,25 @@ openclaw directory groups list --channel zalouser
 openclaw directory groups list --channel zalouser --query "work"
 openclaw directory groups members --channel zalouser --group-id <id>
 ```
+
+## Self ("me")
+
+```bash
+openclaw directory self --channel zalouser
+```
+
+If the channel does not support this, the command exits `1`. If it returns no identity, the command exits `0` and JSON shows why:
+
+```json
+{
+  "status": "unavailable",
+  "channel": "telegram",
+  "accountId": "default",
+  "reason": "plugin-returned-no-self-identity"
+}
+```
+
+For `plugin-returned-no-self-identity`, check the account's configuration and sign-in. `self-identity-unsupported` means that the channel does not provide one.
 
 ## Related
 

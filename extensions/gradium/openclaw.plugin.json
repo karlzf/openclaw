@@ -1,5 +1,9 @@
 {
   "id": "gradium",
+  "categories": ["voice"],
+  "homepage": "https://gradium.ai/",
+  "termsOfServiceUrl": "https://gradium.ai/terms-of-service",
+  "capabilityCatalogEntry": "./capability-catalog.ts",
   "activation": {
     "onStartup": false
   },

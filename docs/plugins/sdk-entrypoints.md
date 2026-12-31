@@ -1,16 +1,25 @@
 ---
-summary: "Reference for defineToolPlugin, definePluginEntry, defineChannelPluginEntry, and defineSetupPluginEntry"
+summary: "Plugin entry helpers, and reference for SDK runtimes that plugins load on demand"
 title: "Plugin entry points"
 sidebarTitle: "Entry Points"
 read_when:
   - You need the exact type signature of defineToolPlugin, definePluginEntry, or defineChannelPluginEntry
-  - You want to understand registration mode (full vs setup vs CLI metadata)
+  - You want to understand registration mode (full, setup, or CLI metadata)
   - You are looking up entry point options
 ---
 
-Every plugin exports a default entry object. The SDK provides a helper for
-each entry shape: `defineToolPlugin`, `definePluginEntry`,
-`defineChannelPluginEntry`, `defineSetupPluginEntry`.
+Every plugin exports a default entry object. The SDK provides a helper for each entry shape: `defineToolPlugin`, `definePluginEntry`, `defineChannelPluginEntry`, and `defineSetupPluginEntry`.
+
+All plugin APIs are [experimental](/plugins/sdk-overview#api-stability), including these helpers. Pin and test the OpenClaw host versions your plugin supports.
+
+`openclaw/plugin-sdk/plugin-entry` also exports these types:
+
+| Types                                                                                        | For                                                                                 |
+| -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `PluginHookBeforeModelRequestEvent`, `PluginHookBeforeModelRequestResult`                    | [Model request hooks](/plugins/hooks/prompt-and-session#final-model-request-policy) |
+| `PluginMetricFamilyDeclaration`, `PluginMetricLabels`, `PluginMetrics`, `PluginMetricFamily` | [Plugin metrics](/gateway/prometheus#plugin-metric-families)                        |
+
+Gateway adapters publish to GitHub through `GatewayRequestHandlerOptions.context.githubPublicationService`. See the [GitHub publication method mapping](/plugins/sdk-migration/how-to-migrate#await-github-publication-operations).
 
 <Tip>
   **Looking for a walkthrough?** See [Tool Plugins](/plugins/tool-plugins),
@@ -18,538 +27,324 @@ each entry shape: `defineToolPlugin`, `definePluginEntry`,
   [Provider Plugins](/plugins/sdk-provider-plugins) for step-by-step guides.
 </Tip>
 
-## Package entries
-
-Installed plugins point `package.json` `openclaw` fields at both source and
-built entries:
-
-```json
-{
-  "openclaw": {
-    "extensions": ["./src/index.ts"],
-    "runtimeExtensions": ["./dist/index.js"],
-    "setupEntry": "./src/setup-entry.ts",
-    "runtimeSetupEntry": "./dist/setup-entry.js"
-  }
-}
-```
-
-- `extensions` and `setupEntry` are source entries, used for workspace and git
-  checkout development.
-- `runtimeExtensions` and `runtimeSetupEntry` select the built entries instead
-  of the corresponding source entries.
-- `runtimeExtensions`, when present, must match `extensions` in array length
-  (entries pair positionally). `runtimeSetupEntry` requires `setupEntry`.
-- If a `runtimeExtensions`/`runtimeSetupEntry` artifact is declared but
-  missing, installation fails and discovery reports a packaging error for that
-  entry; OpenClaw does not silently fall back to source.
-- Without an explicit runtime entry, package discovery through
-  `plugins.load.paths` or global roots looks for matching JavaScript peers under
-  `dist/` first, then beside the TypeScript source entry. For `src/` entries,
-  it checks both flattened `dist/` output and output retaining `dist/src/`.
-  At each location, `.mts` prefers `.mjs` and `.cts` prefers `.cjs`; `.ts` and
-  `.tsx` try `.js`, `.mjs`, then `.cjs`. Installation, discovery, setup, runtime
-  loading, and published-package verification use the same candidate order.
-- A `plugins.load.paths` entry that resolves inside the host's own bundled
-  plugin tree is discovered as that bundled plugin, so it keeps the bundled
-  entry point and bundled provenance whether or not compiled output exists
-  beside the source. Selecting a bundled plugin's own path never reclassifies it.
-- Package installation and managed installed-package discovery require compiled
-  output for TypeScript extension and setup entries. Missing compiled output is
-  a packaging error, not a reason to fall back to TypeScript.
-- Trusted local/source development paths can use TypeScript when no runtime
-  entry is declared. These include workspace plugins, explicit local load paths,
-  untracked local plugin directories, and linked source checkouts. Workspace
-  discovery keeps the source entry rather than inferring built peers.
-- All entry paths must stay inside the plugin package directory. Runtime
-  entries and inferred built-JS peers do not make an escaping `extensions` or
-  `setupEntry` source path valid.
-
-## `defineToolPlugin`
-
-**Import:** `openclaw/plugin-sdk/tool-plugin`
-
-For plugins that only add agent tools. Keeps the source small, infers config
-and tool-parameter types from TypeBox schemas, wraps plain return values in
-the OpenClaw tool-result format, and exposes static metadata that
-`openclaw plugins build` writes into the plugin manifest (`contracts.tools`,
-`configSchema`).
-
-```typescript
-import { Type } from "typebox";
-import { defineToolPlugin } from "openclaw/plugin-sdk/tool-plugin";
-
-export default defineToolPlugin({
-  id: "stock-quotes",
-  name: "Stock Quotes",
-  description: "Fetch stock quotes.",
-  configSchema: Type.Object({
-    apiKey: Type.Optional(Type.String({ description: "API key." })),
-  }),
-  tools: (tool) => [
-    tool({
-      name: "quote",
-      label: "Quote",
-      description: "Fetch a quote.",
-      parameters: Type.Object({
-        symbol: Type.String({ description: "Ticker symbol." }),
-      }),
-      outputSchema: Type.Object(
-        {
-          symbol: Type.String(),
-          hasKey: Type.Boolean(),
-        },
-        { additionalProperties: false },
-      ),
-      execute: async ({ symbol }, config) => ({ symbol, hasKey: Boolean(config.apiKey) }),
-    }),
-  ],
-});
-```
-
-- `configSchema` is optional; omitting it uses a strict empty object schema
-  (the generated manifest still includes `configSchema`).
-- `execute` returns a plain string or JSON-serializable value; the helper
-  wraps it as a text tool result with `details` set to the original
-  (unstringified) return value.
-- `outputSchema` optionally describes that original `details` value for Code
-  Mode and Tool Search. Catalog calls reject an invalid schema before execution
-  and validate the final value before returning it.
-- For custom tool results, `openclaw/plugin-sdk/tool-results` exports
-  `textResult` and `jsonResult`.
-- Tool names are static, so `openclaw plugins build` derives
-  `contracts.tools` from the declared tools without hand-duplicated names.
-- Runtime loading stays strict: installed plugins still need
-  `openclaw.plugin.json` and `package.json` `openclaw.extensions`. OpenClaw
-  never executes plugin code to infer missing manifest data.
-
-## `definePluginEntry`
-
-**Import:** `openclaw/plugin-sdk/plugin-entry`
-
-For provider plugins, advanced tool plugins, hook plugins, and anything that
-is **not** a messaging channel.
-
-```typescript
-import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-
-export default definePluginEntry({
-  id: "my-plugin",
-  name: "My Plugin",
-  description: "Short summary",
-  register(api) {
-    api.registerProvider({/* ... */});
-    api.registerTool({/* ... */});
-  },
-});
-```
-
-| Field                     | Type                                                             | Required | Default             |
-| ------------------------- | ---------------------------------------------------------------- | -------- | ------------------- |
-| `id`                      | `string`                                                         | Yes      | -                   |
-| `name`                    | `string`                                                         | Yes      | -                   |
-| `description`             | `string`                                                         | Yes      | -                   |
-| `kind`                    | `string` (deprecated, see below)                                 | No       | -                   |
-| `configSchema`            | `OpenClawPluginConfigSchema \| () => OpenClawPluginConfigSchema` | No       | Empty object schema |
-| `reload`                  | `OpenClawPluginReloadRegistration`                               | No       | -                   |
-| `nodeHostCommands`        | `OpenClawPluginNodeHostCommand[]`                                | No       | -                   |
-| `securityAuditCollectors` | `OpenClawPluginSecurityAuditCollector[]`                         | No       | -                   |
-| `register`                | `(api: OpenClawPluginApi) => void`                               | Yes      | -                   |
-
-- `id` must match your `openclaw.plugin.json` manifest.
-- External session catalogs use
-  `openclaw/plugin-sdk/session-catalog` and register a
-  `SessionCatalogProvider` with `api.registerSessionCatalog(...)`. Required
-  provider fields are `id`, `label`, `list`, and `read`; optional hooks are
-  `resolveCreateSession`, `continueSession`, `checkUpstreamActivity`, `archive`,
-  `openTerminal`, and `startTerminalSession`. Core owns the
-  `sessions.catalog.*` Gateway methods; providers return host, session,
-  transcript, and terminal-plan projections without registering RPCs. A list
-  provider should call the optional
-  `onHost(host)` callback as each host settles; the returned host array remains
-  required as the final compatibility snapshot.
-
-  Transcript items may include a `sender` with a qualified `SessionParticipant`
-  identity and optional display label or avatar. Supply only source-known
-  attribution; the viewer and the session adopter are not transcript authors.
-  Core resolves profile identities against current profile data, including merges.
-  User items without attribution display as **User**.
-
-  Native source titles are presentation, not unique session labels. When adopting
-  a new source, pass its title as `displayName` to the owner-authorized
-  [session creator](/plugins/sdk-runtime); the host bounds and stores that snapshot
-  with the new row. Keep source identity independent of naming, preserve existing
-  labels and snapshots on reuse or recovery, and do not resync native renames.
-
-  A provider may declare one readable transcript route with `shareRoute`. This
-  is a closed contract, not a free-form routing hint:
-
-  ```ts
-  const shareRoute = {
-    kind: "thread-id-prefix",
-    routeSegment: "my-sessions",
-    hostId: "gateway",
-    identifierAlphabet: "lowercase-hex",
-    fullLength: 32,
-    minPrefixLength: 12,
-    lookup: "catalog-list-search-by-thread-id-prefix",
-    ambiguity: "multiple-results-or-next-cursor",
-  } as const;
-  ```
-
-  The provider must return lowercase hexadecimal `threadId` values of exactly
-  32 characters on the declared host. When `list(...)` receives a `search`
-  value that is a valid 12-32 character prefix, that host must return only rows
-  whose `threadId` starts with the prefix. Return every match up to the requested
-  limit and set `nextCursor` when more may exist. The Control UI resolves only
-  one result with no next page; multiple rows or `nextCursor` are explicitly
-  ambiguous and never select the first row.
-
-  Named share links use `/<routeSegment>/<title-slug>-<id-prefix>` with the same
-  bounded slug as regular session links. Return the title in the catalog row's
-  `name`; the Control UI uses it to refresh the decorative slug. Only the id
-  suffix selects the transcript. Bare-id and stale-title links remain valid,
-  and titles never resolve an ambiguous id.
-
-  `routeSegment` must not use the first segment of a built-in Control UI route
-  or alias, and it must be unique across active session catalogs. Invalid,
-  unsupported, reserved, or multiply owned descriptors fail closed; catalog
-  sessions remain available through the generic
-  `/chat/<agent>?catalog=...&host=...&thread=...` URL. The shared session URL
-  contract owns the built-in reservation decision: its share-path builder
-  returns `null` for reserved segments, and the Gateway omits reserved
-  descriptors before publishing catalogs. Keep one plugin-owned descriptor
-  constant and reuse it for registration, prefix lookup, and URL generation so
-  those obligations cannot drift.
-
-  CLI-backed catalogs that expose the same local-plus-paired-node shape can use
-  `createSessionCatalogFamily(...)`. The family composer owns canonical cursor
-  validation, node payload validation, host projection, adopted-session
-  projection, per-host publication, read routing, single-flight continuation
-  per resolved agent and source, and terminal plan routing. Different agents
-  do not share in-flight adoption results; adopted-source lookup keys remain
-  host/thread pairs. The provider must supply its local store reads,
-  identifiers and commands, error text, capability projection, continuation
-  availability and persistence operations, upstream-activity check, and terminal
-  executable/arguments. There are no default continuation, capability-mutation,
-  or terminal authorities. Use `createSessionCatalogNodeHostBindings(...)` to
-  build the matching list/read/terminal node commands and terminal-only invoke
-  policy from those explicit provider inputs.
-
-  The same entrypoint exports `sessionCatalogPaging`, which groups the bounded
-  list/read parameter parsers, canonical base64url cursor codec, and bounded
-  UTF-8 transcript pager. Providers pass their own identifier pattern and
-  validation messages into `parseReadParams(...)` and `parseListParams(...)`.
-
-  `resolveCreateSession({ agentId })` must return a config-derived model/runtime
-  target before OpenClaw advertises creation or calls `startTerminalSession`.
-  Use
-  [`api.runtime.agent.resolveSessionCatalogCreateTarget(...)`](/plugins/sdk-runtime#api-runtime-agent)
-  to apply the host's runtime and model-allowlist policy instead of duplicating
-  it.
-
-  `startTerminalSession({ agentId, cwd, initialMessage?, nodeId? })` creates a
-  fresh CLI terminal plan. Return either a local plan (`kind: "local"`, `argv`,
-  and the exact `cwd`, plus optional `env`, `pathEnv`, and `title`) or a paired-node
-  plan (`kind: "node"`, `nodeId`, `command`, `paramsJSON`, and the exact `cwd`).
-  The `sessions.catalog.startTerminal` RPC requires `operator.admin` plus
-  `gateway.cliAgents.enabled` and `gateway.terminal.enabled`. The caller
-  provisions `cwd`; the Gateway requires an existing absolute local directory,
-  rejects a changed plan cwd or host, and applies the normal agent-sandbox,
-  node-pairing, deadline, and connection-ownership checks before opening the
-  PTY.
-
-- `kind` is deprecated: declare an exclusive slot (`"memory"` or
-  `"context-engine"`) in the `openclaw.plugin.json` manifest `kind` field
-  instead. Runtime-entry `kind` remains only as a compatibility fallback for
-  older plugins.
-- `configSchema` can be a function for lazy evaluation. OpenClaw resolves and
-  memoizes the schema on first access, so expensive schema builders only run
-  once.
-- A `nodeHostCommands` descriptor can define `isAvailable({ config, env })`.
-  Returning `false` omits that command and its capability from the headless
-  node's Gateway declaration. OpenClaw evaluates it against the node-local
-  startup config; command handlers should still validate availability when
-  invoked.
-
-### Computer Use providers
-
-**Import:** `openclaw/plugin-sdk/computer-use`
-
-Node-local Computer Use plugins register one provider through
-`registerComputerUseProvider(api, provider)`. The helper owns the
-`screen.snapshot` and dangerous `computer.act` command registrations and the
-matching Gateway invoke policy; the provider owns availability, execution,
-serialization, frame state, driver lifecycle, and cleanup.
-
-The same entry point exports the canonical TypeBox schemas, static types, and
-compiled validators for the two command payloads and the snapshot result. A
-node host accepts one provider for the command pair; registering another
-provider conflicts with the existing command registration instead of creating
-a fallback stack.
-
-## `defineChannelPluginEntry`
-
-**Import:** `openclaw/plugin-sdk/channel-core`
-
-Wraps `definePluginEntry` with channel-specific wiring: it automatically
-calls `api.registerChannel({ plugin })`, exposes an optional root-help CLI
-metadata seam, and gates capability and full-runtime callbacks on registration
-mode.
-
-```typescript
-import { defineChannelPluginEntry } from "openclaw/plugin-sdk/channel-core";
-
-export default defineChannelPluginEntry({
-  id: "my-channel",
-  name: "My Channel",
-  description: "Short summary",
-  plugin: myChannelPlugin,
-  setRuntime: setMyRuntime,
-  registerCliMetadata(api) {
-    api.registerCli(/* ... */);
-  },
-  registerFull(api) {
-    api.registerGatewayMethod(/* ... */);
-  },
-  registerCapabilities(api) {
-    api.registerTranscriptSourceProvider(/* ... */);
-  },
-});
-```
-
-| Field                  | Type                                                             | Required | Default             |
-| ---------------------- | ---------------------------------------------------------------- | -------- | ------------------- |
-| `id`                   | `string`                                                         | Yes      | -                   |
-| `name`                 | `string`                                                         | Yes      | -                   |
-| `description`          | `string`                                                         | Yes      | -                   |
-| `plugin`               | `ChannelPlugin`                                                  | Yes      | -                   |
-| `configSchema`         | `OpenClawPluginConfigSchema \| () => OpenClawPluginConfigSchema` | No       | Empty object schema |
-| `setRuntime`           | `(runtime: PluginRuntime) => void`                               | No       | -                   |
-| `registerCliMetadata`  | `(api: OpenClawPluginApi) => void`                               | No       | -                   |
-| `registerFull`         | `(api: OpenClawPluginApi) => void`                               | No       | -                   |
-| `registerCapabilities` | `(api: OpenClawPluginApi) => void`                               | No       | -                   |
-
-Callbacks run per registration mode (full table under
-[Registration mode](#registration-mode)):
-
-- `setRuntime` runs in every mode except `"cli-metadata"` and
-  `"tool-discovery"`. Store the runtime reference here, typically via
-  `createPluginRuntimeStore`.
-- `registerCliMetadata` runs for `"cli-metadata"`, `"discovery"`, and
-  `"full"`. Use it as the canonical place for channel-owned CLI descriptors
-  so root help stays non-activating, discovery snapshots include static
-  command metadata, and normal CLI registration stays compatible with full
-  plugin loads.
-- `registerFull` runs only for `"full"` and `"tool-discovery"`. For
-  `"tool-discovery"` it runs _instead of_ channel registration: OpenClaw
-  skips `registerChannel`/`setRuntime` entirely and calls the full-runtime
-  callback followed by the capability callback. Keep tool registration in
-  `registerFull` and capability providers in `registerCapabilities`.
-- `registerCapabilities` runs for `"discovery"`, `"full"`, and
-  `"tool-discovery"`. Register inert advertised providers here so read-only
-  capability discovery can find them without starting sockets, clients,
-  workers, or services.
-- Discovery registration is non-activating, not import-free: OpenClaw may
-  evaluate the trusted plugin entry and channel plugin module to build the
-  snapshot. Keep top-level imports side-effect-free and put sockets,
-  clients, workers, and services behind `"full"`-only paths.
-- Like `definePluginEntry`, `configSchema` can be a lazy factory; OpenClaw
-  memoizes the resolved schema on first access.
-
-CLI registration:
-
-- Use `api.registerCli(..., { descriptors: [...] })` for plugin-owned root
-  CLI commands you want lazy-loaded without disappearing from the root CLI
-  parse tree. Descriptor names must match letters, numbers, hyphen, and
-  underscore, starting with a letter or number; OpenClaw rejects other
-  shapes and strips terminal control sequences from descriptions before
-  rendering help. Cover every top-level command root the registrar exposes,
-  and declare the same name, description, and subcommand marker in the
-  plugin manifest's `cliCommands` field so root help does not import plugin code.
-  `commands` alone stays on the eager compatibility path.
-- Root descriptors may define a synchronous, pure
-  `machineOutput({ argv, stdoutIsTTY })` resolver for JSON, JSONL, or other
-  machine-readable stdout modes that are not selected solely by `--json`.
-  Parse command tokens with `getRootOptionAwareCommandPath` from
-  `openclaw/plugin-sdk/cli-argv`. Keep the descriptor in a lightweight
-  plugin-local module and reuse it from both `cli-metadata.ts` and full
-  registration; do not import runtime barrels to construct metadata.
-  Meeting runtime shells accept that descriptor through `cli.descriptor`.
-  Nested descriptors do not expose `machineOutput`.
-- Use `api.registerNodeCliFeature(...)` for paired-node feature commands so
-  they land under `openclaw nodes` (equivalent to
-  `registerCli(registrar, { parentPath: ["nodes"], ... })`).
-- For other nested plugin commands, add `parentPath` and register commands
-  on the `program` object passed to the registrar; OpenClaw resolves it to
-  the parent command before calling the plugin.
-- For channel plugins, register CLI descriptors from `registerCliMetadata`
-  and keep `registerFull` focused on runtime-only work.
-- If `registerFull` also registers gateway RPC methods, keep them on a
-  plugin-specific prefix. Reserved core admin namespaces (`config.*`,
-  `exec.approvals.*`, `wizard.*`, `update.*`) always coerce to
-  `operator.admin`.
-
-## `defineSetupPluginEntry`
-
-**Import:** `openclaw/plugin-sdk/channel-core`
-
-For the lightweight `setup-entry.ts` file. Returns just `{ plugin }` with no
-runtime or CLI wiring.
-
-```typescript
-import { defineSetupPluginEntry } from "openclaw/plugin-sdk/channel-core";
-
-export default defineSetupPluginEntry(myChannelPlugin);
-```
-
-OpenClaw loads this instead of the full entry when a channel is disabled or
-unconfigured. See
-[Setup and Config](/plugins/sdk-setup#setup-entry) for when this matters.
-
-Pair `defineSetupPluginEntry(...)` with the narrow setup helper families:
-
-| Import                                  | Use for                                                                                                                                                                            |
-| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `openclaw/plugin-sdk/setup-runtime`     | Runtime-safe setup helpers: `createSetupTranslator`, import-safe setup patch adapters, lookup-note output, `promptResolvedAllowFrom`, `splitSetupEntries`, delegated setup proxies |
-| `openclaw/plugin-sdk/channel-setup`     | Optional-install setup surfaces                                                                                                                                                    |
-| `openclaw/plugin-sdk/channel-dm-policy` | Account-aware DM policy descriptors for setup flows                                                                                                                                |
-| `openclaw/plugin-sdk/setup-tools`       | Setup/install CLI, archive, and docs helpers                                                                                                                                       |
-| `openclaw/plugin-sdk/archive`           | Bounded archive extraction and single-entry reads                                                                                                                                  |
-| `openclaw/plugin-sdk/root-walk`         | Budgeted, root-bounded directory walking                                                                                                                                           |
-| `openclaw/plugin-sdk/secret-file`       | Pinned secret reads and first-writer-wins creation                                                                                                                                 |
-
-Keep heavy SDKs, CLI registration, and long-lived runtime services in the
-full entry.
-
-Bundled workspace channels that split setup and runtime surfaces can use
-`defineBundledChannelSetupEntry(...)` from
-`openclaw/plugin-sdk/channel-entry-contract` instead. It lets the setup
-entry keep setup-safe plugin/secrets exports while still exposing a runtime
-setter:
-
-```typescript
-import { defineBundledChannelSetupEntry } from "openclaw/plugin-sdk/channel-entry-contract";
-
-export default defineBundledChannelSetupEntry({
-  importMetaUrl: import.meta.url,
-  plugin: {
-    specifier: "./channel-plugin-api.js",
-    exportName: "myChannelPlugin",
-  },
-  runtime: {
-    specifier: "./runtime-api.js",
-    exportName: "setMyChannelRuntime",
-  },
-  registerSetupRuntime(api) {
-    api.registerHttpRoute({
-      path: "/my-channel/events",
-      auth: "plugin",
-      handler: async (req, res) => {
-        /* setup-safe route */
-      },
-    });
-  },
-});
-```
-
-Use this only when a setup flow truly needs a lightweight runtime setter or
-setup-safe gateway surface for an unconfigured channel.
-`registerSetupRuntime` runs only for `"setup-runtime"` loads; keep it
-limited to config-only routes or methods required by that setup flow.
-
-## Registration mode
-
-`api.registrationMode` tells your plugin how it was loaded:
-
-| Mode               | When                                               | Runtime     | What to register                                                                                                |
-| ------------------ | -------------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------- |
-| `"full"`           | Normal gateway startup                             | Live        | Everything                                                                                                      |
-| `"discovery"`      | Read-only capability discovery                     | Live        | Channel registration, static CLI descriptors, and inert providers; skip sockets, workers, clients, and services |
-| `"tool-discovery"` | Scoped load to list or run specific plugins' tools | Live        | Capability/tool registration only; no channel activation                                                        |
-| `"setup-only"`     | Disabled/unconfigured channel                      | Unavailable | Channel registration only                                                                                       |
-| `"setup-runtime"`  | Setup flow with runtime available                  | Live        | Channel registration plus only the lightweight runtime needed during setup                                      |
-| `"cli-metadata"`   | Root help / CLI metadata capture                   | Unavailable | CLI descriptors only                                                                                            |
-
-In `"cli-metadata"` and `"setup-only"` modes, accessing a runtime capability throws an error naming the plugin and mode. Defer runtime access out of `register()` or declare root commands in the manifest's `cliCommands` so CLI metadata can be collected without executing the plugin.
-
-`defineChannelPluginEntry` handles this split automatically. If you use
-`definePluginEntry` directly for a channel, check mode yourself and remember
-`"tool-discovery"` skips channel registration:
-
-```typescript
-register(api) {
-  if (
-    api.registrationMode === "cli-metadata" ||
-    api.registrationMode === "discovery" ||
-    api.registrationMode === "full"
-  ) {
-    api.registerCli(/* ... */);
-    if (api.registrationMode === "cli-metadata") return;
-  }
-
-  if (api.registrationMode === "tool-discovery") {
-    // Register capability-only surfaces (providers/tools), no channel.
-    return;
-  }
-
-  api.registerChannel({ plugin: myPlugin });
-  if (api.registrationMode !== "full") return;
-
-  // Heavy runtime-only registrations
-  api.registerService(/* ... */);
-}
-```
-
-Long-lived services may emit small invalidation or lifecycle events through
-their service context:
-
-```typescript
-api.registerService({
-  id: "index-events",
-  start(ctx) {
-    ctx.gatewayEvents?.emit("changed", { revision: 1 }, { scope: "operator.read" });
-  },
-});
-```
-
-OpenClaw namespaces this as `plugin.<plugin-id>.changed`. Event names are one
-lowercase segment, payloads must be bounded JSON, and the scope must be
-`operator.read`, `operator.write`, or `operator.admin`. The emitter exists only
-for the service lifetime and is revoked after stop or failed start. Prefer
-version or invalidation payloads over full records so authorized clients reread
-canonical state through the plugin's scoped Gateway methods.
-
-Discovery mode builds a non-activating registry snapshot. It may still
-evaluate the plugin entry and the channel plugin object so OpenClaw can
-register channel capabilities and static CLI descriptors. Treat module
-evaluation in discovery as trusted but lightweight: no network clients,
-subprocesses, listeners, database connections, background workers,
-credential reads, or other live runtime side effects at top level.
-
-Treat `"setup-runtime"` as the window where setup-only startup surfaces must
-exist without re-entering the full bundled channel runtime. Good fits are
-channel registration, setup-safe HTTP routes, setup-safe gateway methods,
-and delegated setup helpers. Heavy background services, CLI registrars, and
-provider/client SDK bootstraps still belong in `"full"`.
+<a id="where-each-section-moved" />
+
+## Entry reference
+
+- <a id="tool-policy-vocabulary" />[Tool policy vocabulary](/plugins/sdk-entrypoints/tool-policy-and-sandbox#tool-policy-vocabulary)
+- <a id="sandbox-bind-parsing" />[Sandbox bind parsing](/plugins/sdk-entrypoints/tool-policy-and-sandbox#sandbox-bind-parsing)
+- <a id="package-entries" />[Package entries](/plugins/sdk-entrypoints/package-entries#package-entries)
+- <a id="definetoolplugin" />[defineToolPlugin](/plugins/sdk-entrypoints/define-tool-plugin#definetoolplugin)
+- <a id="definepluginentry" />[definePluginEntry](/plugins/sdk-entrypoints/define-plugin-entry#definepluginentry)
+- <a id="native-provider-factories" />[Native provider factories](/plugins/sdk-entrypoints/native-providers#native-provider-factories)
+- <a id="computer-use-providers" />[Computer Use providers](/plugins/sdk-entrypoints/native-providers#computer-use-providers)
+- <a id="definechannelpluginentry" />[defineChannelPluginEntry](/plugins/sdk-entrypoints/define-channel-plugin-entry#definechannelpluginentry)
+- <a id="definesetuppluginentry" />[defineSetupPluginEntry](/plugins/sdk-entrypoints/define-setup-plugin-entry#definesetuppluginentry)
+- <a id="registration-mode" />[Registration mode](/plugins/sdk-entrypoints/registration-mode#registration-mode)
 
 ## Plugin shapes
 
-OpenClaw classifies loaded plugins by their registration behavior:
+OpenClaw classifies loaded plugins as `plain-capability`, `hybrid-capability`, `hook-only`, or `non-capability`. See [Plugin shapes](/plugins/architecture#plugin-shapes), or run `openclaw plugins inspect <id>`.
 
-| Shape                 | Description                                        |
-| --------------------- | -------------------------------------------------- |
-| **plain-capability**  | One capability type (e.g. provider-only)           |
-| **hybrid-capability** | Multiple capability types (e.g. provider + speech) |
-| **hook-only**         | Only hooks, no capabilities                        |
-| **non-capability**    | Tools/commands/services but no capabilities        |
+## Offline worker runtime artifacts
 
-Use `openclaw plugins inspect <id>` to see a plugin's shape.
+Image-preparation tools can import `openclaw/runtime-artifacts` to export the node runtime and worker archives from a built OpenClaw installation:
+
+```ts
+import {
+  prepareWorkerRuntimeArtifacts,
+  qualifyWorkerRuntimePlugins,
+  resolveNodeBootstrapPlugins,
+  workerBundleArchiveRelativePath,
+} from "openclaw/runtime-artifacts";
+
+const selection = await qualifyWorkerRuntimePlugins({ packageRoot, config });
+const artifacts = await prepareWorkerRuntimeArtifacts({
+  packageRoot,
+  runningBuildId,
+  plugins: resolveNodeBootstrapPlugins(selection),
+  outputDirectory,
+});
+const workerPath = workerBundleArchiveRelativePath(artifacts.workerBundle.tarballSha256);
+```
+
+Qualification covers only this installation's bundled plugins, not configured external plugin paths.
+
+The output directory must not exist, its parent must exist, and it must be outside the installed package. The result records the build, plugins, platform, architecture, archive paths, sizes, and SHA-256 digests. Keep the export until the transfer finishes.
+
+The Crabbox plugin's lazy `cli-runtime-api` artifact installs and checks transferred archives:
+
+| Function                                                            | Use                                                                                                                                                                                                                                                                               |
+| ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `createCrabboxOfflineRuntimeSetup`                                  | Takes absolute archive paths, sizes, digests, build and manifest identity, and `workerPath` as the worker archive's `packageRelativePath`. Returns a credential-free command. Run it as the runtime user on a matching platform with Node and archive extraction tools installed. |
+| `createCrabboxRuntimeCacheVerification`                             | Takes the same identity without local paths. Returns a command that rejects missing or corrupt caches without installing. It does not hash every installed file.                                                                                                                  |
+| `readCrabboxRuntimeInstallation`, `parseCrabboxRuntimeInstallation` | Validate the command's stdout, or a decoded result, against the expected identity. The receipt records `installed` or `existing-verified`.                                                                                                                                        |
+
+Verify again before later use.
+
+## Code Mode executor runtime
+
+Use `openclaw/plugin-sdk/code-mode-executor-runtime` to implement the `quickjs` executor. Declare `quickjs` in `contracts.codeModeExecutors` and export `codeModeExecutor` from the plugin's top-level `code-mode-executor-api` artifact. OpenClaw loads it only when QuickJS is selected. If the selected executor is missing or disabled, Code Mode fails; it never uses a less isolated one.
+
+`CodeModeExecutor.execute(input, options)` receives guest source, tool declarations, namespace descriptors, resource limits, and a host bridge. Return a completion, a failure, or a waiting result with a `CodeModeExecutorContinuation`:
+
+- `resume` continues the run. You can call it once.
+- `retainedBytes` reports a size estimate.
+- `dispose` cleans up. It can be retried after a failure and does nothing after `resume`.
+
+The controller's `__openclaw*` hook protocol is experimental. Before you evaluate `CODE_MODE_CONTROLLER_SOURCE`, register `__openclawHostTakeBridgeReply` next to `__openclawHostRequest`. To settle, stage replies on the host and call `__openclawSettleBridge()` with no arguments; the controller pulls replies until the callback returns `undefined`. Return each reply as an object with own data properties `id`, `ok`, and `json`, never through property assignment on a guest object. The older `__openclawSettleBridge(id, ok, payload)` form is not supported.
+
+## Native MCP App adapters
+
+A harness that owns MCP connections can implement `acquireMcpAppRuntime` alongside `loadMcpToolCatalog`. It receives the session identity, configured server names, session tool overrides, requester identity, and an `assertCurrent` guard. Return a `SessionMcpRuntimeLease` over the existing connection; do not create a second client to launch an App.
+
+- For a cold session, call the optional `prepareSession` callback. Its envelope has `version: 1`, `purpose: "mcp-app"`, and `params` with host capabilities, credentials, environment, and session facts. Start the native session inside its `run` callback, then use the resulting connection. Do not submit a model turn. Return `undefined` only when no preparation or existing binding is available.
+- Implement `assertOwnerCurrent` to recheck the exact thread and client. `callTool` accepts optional `_meta` and `assertCurrent`; run the guard immediately before the request. Metadata does not grant permission.
+- Publish entrypoints, structured settings, and mention discovery in `McpToolCatalog` without adding model tools.
+- `canReadLocalFiles(serverName)` is only for a transport that can read files on the Gateway host.
+
+Codex app-server `mcpServer/resource/read` does not accept `_meta`, so native remote MCP reads cannot request metadata-selected representations.
+
+## MCP subprocess runtime
+
+Load `mcpStdioRuntime` with a dynamic `import()` when you open a connection, not during plugin registration:
+
+```ts
+const { mcpStdioRuntime } = await import("openclaw/plugin-sdk/agent-harness-runtime");
+const { createMcpStdioClient } = await mcpStdioRuntime.load();
+```
+
+`createMcpStdioClient(params)` starts an MCP proxy subprocess for your plugin. OpenClaw handles the process and its descendants, message framing, deadlines, and shutdown.
+
+| Parameter                                                                 | Meaning                                                                                                                                                                                      |
+| ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `command`, optional `args`, `env`                                         | The process. `env` is exact; the child inherits nothing else.                                                                                                                                |
+| `clientInfo`, `protocolVersion`                                           | `clientInfo` has `name` and `version`. The server must return exactly the requested protocol version.                                                                                        |
+| `startupTimeoutMs`, `maxPendingRequests`, `maxFrameBytes`                 | Limits. `maxFrameBytes` applies to each message, including its newline. Response IDs must be safe integers.                                                                                  |
+| `errors.unavailable(message, cause?)`, `errors.protocol(message, cause?)` | Each returns an `Error`. The first covers process, lifecycle, admission, deadline, and cancellation failures. The second covers malformed frames, JSON-RPC errors, and handshake violations. |
+
+The client exposes:
+
+- `isAvailable()`: whether initialization completed and the connection is usable.
+- `request(method, params, { timeoutMs, signal? })`: waits for startup and returns the object result. An already-aborted signal, a full pending limit, or a JSON-RPC error rejects only that call. Cancelling or timing out a request in progress closes the whole connection.
+- `stop()`: rejects pending requests and waits for process cleanup. It rejects with `proxy cleanup could not be confirmed` if cleanup is uncertain. It never stops a separate service behind the proxy's socket.
+
+Malformed frames, failed initialization, write failures, and unexpected exit also close the connection. Create a new client to reconnect. Unexpected-exit errors include up to 32 KiB of stderr.
+
+If `stop()` had to force the process to exit, `cleanupResult` describes it: `reason: "forced-relay-exit"`, `signalRequested`, `exit`, `durationMs`, `escalationAfterMs`, and `signalError`.
+
+## Workspace access
+
+Use `openclaw/plugin-sdk/agent-workspace-runtime` to serve a workspace that lives on another host. See [workspace files on the harness host](/plugins/sdk-agent-harness/core-ownership#workspace-files-on-the-harness-host) and [memory SDK migration](/concepts/memory-provenance#memory-sdk-migration).
+
+Access that has not started or has stopped throws `WorkspaceAccessUnavailableError` with code `WORKSPACE_ACCESS_UNAVAILABLE`. Check it with `isWorkspaceAccessUnavailableError(error)`, not by message text.
+
+| API                                                             | Use                                                                                                                                                                                                                                                                    |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AgentHarnessHostCapabilities.prepareLocalExecScratch({ cwd })` | Prepares the local workspace's `.openclaw/tmp/` and returns `TMPDIR`, `TMP`, and `TEMP` for the session's child shells. Do not apply them to a shared server process, or to remote or sandbox processes.                                                               |
+| `createFileExclusive` (optional bridge operation)               | Creates a complete file only if the path does not exist. Returns `"created"` or `"exists"`. Must be an atomic exclusive create. Without it, `agents.files.set` with `expectedMissing: true` refuses; update the provider or create the file on its host and reload it. |
+| `createWorkspaceBootstrapFilePolicy({ workspaceDir, config })`  | Restricts the bridge to bootstrap documents and configured `bootstrap-extra-files` patterns. Check `canList` for directory metadata, `canRead` for file bytes, and `canWrite` for the four owner-editable documents.                                                   |
+| `resolveWorkspaceWorkerArgv("memory" \| "skills")`              | Worker launcher arguments; append the operation arguments. Worker-thread callers use `resolveWorkspaceWorkerUrl` and `resolveWorkspaceWorkerExecArgv`. Use the same OpenClaw version on Gateway and node.                                                              |
+
+### Remote memory files
+
+The optional `memoryFiles` provider keeps workspace Memory files on the host while the index, embedding providers, and sessions stay on Gateway.
+
+- The Memory file worker supports `--files <workspace>` and receives no embedding credentials.
+- `createWorkspaceMemoryFileClient` maps Gateway and host paths. Supply `request` for one JSON exchange, `subscribe` for the `--watch-files` JSON-line stream, and the binding's abort signal.
+- `memoryFiles.maintenance` routes historical corpus and forget operations to the host. Without it, a remote binding fails instead of using Gateway files.
+- Requester-scoped `commitContent` calls carry `assertCurrent` separately from the request. Recheck it immediately before the remote write.
+
+### Remote Skills
+
+Workspace-owned Skills come from the remote provider. Bundled, plugin, Library, Workshop, and user-level Skills stay on Gateway. Channel-native menus list Gateway Skills only.
+
+| API                                      | Use                                                                                                                                                                                                                                                            |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skillResources`                         | Optional provider for Skill reads. `readInstructions` reads the selected instruction file; `readSkillFiles` supplies a bundle for worker delivery. `readWorkspaceSkillResources` reads a bounded bundle. Check each file's requested and resolved path.        |
+| `installSkillDependencies`               | Installs dependencies on the host. Without host support it fails; it does not install on Gateway.                                                                                                                                                              |
+| `watchSkills(request, onChange, signal)` | Reports Skill source changes until aborted. Send `change` after the initial scan and later edits, `unavailable` if watching stops, and `available` once you have caught up. Without it, Skills refresh on each call. `skills.load.watch: false` disables both. |
+
+The paired-node file-transfer adapter does not support remote Skill install, update, or remove, or ClawHub operations.
+
+## Agent tool execution availability
+
+A listed tool can still refuse a call. Do not infer permission from tool presence, and do not remove refused tools from the model's tool list.
+
+| Surface                   | Refusal                                                |
+| ------------------------- | ------------------------------------------------------ |
+| MCP HTTP bridge           | Guidance with `isError: true`; observers see `blocked` |
+| Codex bridge              | `success: false`                                       |
+| Standalone `tools.invoke` | `ok: false` with a forbidden error                     |
+
+## Agent workspace context
+
+`prepareAgentWorkspaceContext` from `openclaw/plugin-sdk/agent-harness-runtime` prepares bounded workspace context with the bootstrap hooks, privacy filters, and character budgets.
+
+- `scope: "full"` separates the agent instruction snapshot, persona, remaining project context, and tool-routed memory references.
+- `scope: "instructions-only"` selects the workspace's root `AGENTS.md` without persona or memory guidance. When the agent sets [`sharedAgentsDir`](/gateway/config-agents/workspace-and-bootstrap), it also returns the shared `AGENTS.md`. That file has `sharedAgents: true`, and the workspace `AGENTS.md` wins where the two conflict.
+- Optional `projectPath` maps file paths after budgeting. It does not transfer or mount files.
+
+`buildAgentWorkspaceInstructionSnapshot(contextFiles, workspaceDir)` renders the root instruction document, and the shared `AGENTS.md` if present, from already-bounded context. An empty string is a successful capture; keep preparation failures distinguishable and retryable.
+
+Agents API does not support per-turn developer instructions, persona refresh, or turn-scoped memory guidance.
+
+## Subagent progress references
+
+`formatSubagentProgressReference(id)` from `openclaw/plugin-sdk/agent-harness-runtime` returns a display-only four-character UUID suffix, or `undefined`. References can collide. Never use them for routing, authorization, deduplication, or lifecycle keys. Pass the actual worker or thread ID.
+
+## Subagent depth policy
+
+`resolveSubagentCapabilities({ depth, maxSpawnDepth })` from `openclaw/plugin-sdk/agent-harness-runtime` returns the normalized depth, role (`main`, `orchestrator`, or `leaf`), and control scope (`children` or `none`). Pass the session's spawn depth and the current `agents.defaults.subagents.maxSpawnDepth`, or omit it for the default.
+
+## Tool failure diagnostics
+
+`readToolOperatorHint(error)` from `openclaw/plugin-sdk/agent-harness-runtime` reads optional operator advice from a tool failure, or returns `undefined`. Write it only to the operator log, never to model responses, tool-result callbacks, or transcripts, and keep the original error message.
+
+## ACP harness turns
+
+Pass optional `currentInboundContext` to `resolveAgentHarnessBeforePromptBuildResult` from `openclaw/plugin-sdk/agent-harness-runtime` to combine the prompt with its inbound context before prompt hooks run. Label ordinary chat text so a leading file path cannot become a native slash command.
+
+| Result field                  | Contains                                                                                        |
+| ----------------------------- | ----------------------------------------------------------------------------------------------- |
+| `developerInstructions`       | Policy plus plugin system context                                                               |
+| `threadDeveloperInstructions` | Policy without that context, when context is present. Includes hook `systemPrompt` replacements |
+| `turnDeveloperInstructions`   | The wrapped context, when present                                                               |
+
+Host `requestApproval` returns an ID. Call `waitForApproval` with it, then recheck the turn's signal and authority before you allow the native operation. Use the plugin approval timeout, not the agent-run timeout. Put complete action evidence in optional `reviewEvidence`; Control UI reviewers read it, and it never appears in events, lists, history, channels, or push notifications. Optional `detail` is limited to 16,384 characters.
+
+## Session persistence
+
+| Need                                       | API                                                                                                                                                                                                                     |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SessionManager and extension changes       | Awaited methods in `agent-sessions`                                                                                                                                                                                     |
+| Change a session entry                     | `prepareSessionEntryPatch`, or `applySessionEntryPatch` for prepared data (`session-store-runtime`). See [session entry migration](/plugins/sdk-migration/how-to-migrate#prepare-session-entry-changes)                 |
+| Read raw transcript events                 | `await loadTranscriptEvents` (`session-store-runtime`)                                                                                                                                                                  |
+| Post a background notice                   | Capture the session generation first, then `await api.runtime.system.postSessionNotice`. Omit `deliver` for a transcript-only notice. See [background session notices](/plugins/sdk-runtime#background-session-notices) |
+| Prepare session facts                      | `getSessionEntryAsync`, `readSessionUpdatedAtAsync`, `getConversationSessionAsync`, `readAmbientTranscriptWatermarkAsync` (`session-store-runtime`)                                                                     |
+| Prepare native commands                    | `resolveStoredModelOverrideAsync`, `resolveCommandArgMenuAsync` (`command-auth-native`; the menu helper is also in `native-command-registry`)                                                                           |
+| List descriptive metadata                  | `listSessionEntriesAsync`                                                                                                                                                                                               |
+| List sessions by persisted key             | `listSessionEntriesByKeyAsync` (`session-store-runtime` or `runtime.agent.session`)                                                                                                                                     |
+| Disclose entries after awaited preparation | `runtime.agent.session.withSessionEntriesAsync` (also `session-store-runtime`)                                                                                                                                          |
+
+Synchronous SQLite helpers stay available through 2026-12-31; see the [compatibility timeline](/plugins/sdk-migration/removal-timeline), [session and command preparation](/plugins/sdk-migration#session-and-command-preparation), and [transcript migration](/plugins/sdk-migration/how-to-migrate#await-locked-transcript-preparation).
+
+`listSessionEntriesByKeyAsync` takes one `keySelection`:
+
+- `{ kind: "exact", keys }` matches persisted keys by equality.
+- `{ kind: "segment", segment }` matches a complete colon-delimited segment after
+  the first colon, ignoring case.
+- `{ kind: "agent-rest", rests }` matches exact strings after the agent prefix
+  across the store's agent namespaces.
+- `{ kind: "agent-namespace", namespace }` matches an agent-key prefix followed
+  by a colon across the store's agent namespaces.
+
+`withSessionEntriesAsync` takes `stores: [{ agentId, storePath, sessionKeys }]` and runs a synchronous callback over the selected entries. Optional `involvingProfileId` matches owners or direct participants. Optional `profileRelation` takes a numeric GitHub account target and `owned` or `involving` (which adds recorded mentions). An entry must match both when you set both. Apply your own policy inside the callback and serialize there; a returned Promise is rejected.
+
+## Skill authoring
+
+`skill-authoring-runtime` is a private runtime for official plugins that keep learned skills in the per-agent folder named by `agentSkillsDir` in their manifest. Calls take `{ config, agentId }` and a skill name, never a path.
+
+- `resolveSkillsRoot({ config, agentId })` returns the calling plugin's folder for
+  one agent, for listing its skills.
+- `readSkillFile({ config, agentId, skillName, filePath })` and `listSkillFiles`
+  read with byte limits and refuse links.
+- `normalizeSkillFilePath(path)` accepts `SKILL.md` or a relative path below
+  `assets/`, `examples/`, `references/`, `scripts/`, or `templates/`.
+- `parseSkillFrontmatter` parses strictly; `splitSkillFrontmatter` returns the
+  frontmatter record and body and never throws.
+- `validateSkillFile({ skillName, filePath, content, maxSkillBytes })` checks
+  the support path, the `SKILL.md` frontmatter (`name` must match the folder,
+  `description` must be 1 to 1,024 bytes), the size limits, and the skill security
+  scan. It returns the description.
+- `writeSkillFile` and `removeSkillFile` validate, then change one file of one skill. They refuse a skill name that is not one plain folder name and a folder that a link moves outside the root.
+- `commitSkillChange({ config, agentId, skillName, apply })` runs `apply`, refreshes skill discovery, and dispatches one `skill_changed` hook with `source: "plugin"`, the `pluginId`, and the before and after artifacts. A failed `apply` dispatches nothing. Serialize overlapping changes to one skill.
+
+Call these inside a plugin call (a tool, hook, command, service, or `api.lifecycle.runInBackgroundContext` work). If the plugin is disabled, replaced, or unloaded, they throw `PluginInstanceUnavailableError` and change nothing.
+
+Refusals throw `SkillAuthoringError` with a message that says what to change and a `code`: `invalid_path`, `path_escape`, `too_large`, `invalid_frontmatter`, `unsafe_content`, or `no_skills_root`.
+
+## Stateful CLI commands
+
+`runWithLocalStateOwner` from `openclaw/plugin-sdk/cli-state-owner` sends a command to the running local Gateway, or runs it offline when no Gateway is running. If a Gateway change has an uncertain result, it is not repeated locally.
+
+| Option                         | Use                                                                                                                              |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `method`, `params`, `target`   | Gateway method, serializable params, and diagnostic target.                                                                      |
+| `runLocal`                     | Offline work. Open databases and make changes only here. Close plugin-owned stores before it returns.                            |
+| `databaseEngine: "configured"` | Use the configured database engines. Commands routed to a running Gateway do not need PostgreSQL credentials in the CLI process. |
+| `onForeignOwner: "refuse"`     | For commands that require an offline Gateway.                                                                                    |
+| `scopes`                       | Authorization scopes. Defaults to `operator.admin`.                                                                              |
+
+If an operation needs several requests and has started on the Gateway, do not switch to `runLocal` when a later request fails.
+
+In a Gateway handler, use `captureLocalStateMutationGuard` from `openclaw/plugin-sdk/gateway-runtime` and pass its assertion to your writer. For channel sends, use `runWithLocalStateMutationOwner`. `isImplicitLocalGatewayTargetFromCli` tells you whether the command targets the local Gateway by default. Use versioned RPC names, because an updated Gateway does not mean an updated plugin.
+
+## Prepared Decision HTTP runtime
+
+`openclaw/plugin-sdk/decisions-http-runtime` runs JSON Decision protocols for a provider. Import it lazily. `evaluateDecisionHttp(context, route)` takes the prepared V2 context; `executeDecisionHttp(execution)` takes the same facts explicitly.
+
+The route supplies the base URL, relative endpoint path, serialized body (omit it for a GET), and a decoder. Optional fields: `authHeaders` replaces the default `Authorization: Bearer` header, `statusReason` maps a provider status, and `maxResponseBytes` changes the 1 MiB read bound.
+
+It makes one request, follows no redirects, and never discovers credentials or retries.
+
+| Status        | Classified as                  |
+| ------------- | ------------------------------ |
+| 401, 403      | Authentication                 |
+| 429           | Rate-limited, with Retry-After |
+| 400, 413, 422 | Unsupported input              |
+| Other         | Transport                      |
+
+A decoder that throws returns an invalid response. Your provider handles eligibility, retention controls, retries, and validation of decoded results.
+
+## OpenAI-compatible Decisions runtime
+
+`openclaw/plugin-sdk/decisions-openai-runtime` supplies the Decisions codec for OpenAI-compatible endpoints. Import it only from a lazy decision runtime.
+
+- `evaluateOpenAICompatibleDecision(batch, context, route)` takes a prepared V2 context and a `{ provider, baseUrl, modelId? }` route. `baseUrl` is the API prefix before `/decisions`; `modelId` changes only the model name sent to the endpoint. Check that the endpoint supports Decisions first.
+- `supportsOpenAIDecisionBatch(batch, reasoning)` checks whether a batch fits the protocol. Malformed contracts throw; valid but unsupported requests return `false`.
+
+Results keep Boolean, choice, and score distributions, token usage, and per-question refusals. Use `ModelInferenceCapabilitiesSchema` from the `decisions` subpath to declare catalog capabilities.
+
+## Resource profile
+
+`openclaw/plugin-sdk/resource-profile` exports `getResourceProfile`, `onResourceProfileChange`, and the `ResourceProfile` type. See [Resource profile](/plugins/sdk-runtime#resource-profile).
+
+## Runtime request headers
+
+`openclaw/plugin-sdk/provider-request-headers` exports the `ModelRequestHeaders` type and `omitNullRequestHeaders`. Runtime headers can contain `null` deletion markers. Preserve them through merges and OpenAI SDK calls, and use the helper after the final merge when an HTTP client needs a string-only map.
+
+### Node workspace process environment
+
+A node-host workspace lease may expose `processEnvironment`. Call `prepare` after generic environment sanitization, `assertCurrent` immediately before you start a process, and `redactOutput` for diagnostics. Saved copies expire with the lease.
+
+From `process-runtime`:
+
+| Export                        | Use                                                                                                                         |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `AGENT_GIT_CONFIG_PARAMETERS` | Git maintenance defaults for agents. Append after inherited Git configuration.                                              |
+| `createBoundedLineFramer`     | Bounded LF-delimited byte streams. Keeps incomplete lines and leaves CR handling to the caller.                             |
+| `stripGatewayAllocatorEnv`    | Removes `MALLOC_CONF` and jemalloc `LD_PRELOAD` entries in place from a copied child environment. Never pass `process.env`. |
+
+### Session Share catalog commands
+
+| Command                                                                                | Accepts                                                     |
+| -------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `openclaw.sessions.catalog.list.v1` (node)                                             | `profileRelation`, `includeOriginalPath`                    |
+| `openclaw.sessions.catalog.read.v1` (node)                                             | `profileRelation`                                           |
+| `session-share.catalog.list/read` (outbound Gateway, advertised in `features.methods`) | List accepts `profileRelation`, never `includeOriginalPath` |
+
+Allow the node commands on the receiver, and advertise and approve them on the source. The only source target is `{ type: "github-account", id: "123" }`, with `owned` or `involving`. See [Session Share](/plugins/session-share).
+
+## Native embedding wire codecs
+
+`openclaw/plugin-sdk/embedding-native-runtime` builds requests and reads vectors for Google, Bedrock, and Voyage embeddings. It does not resolve credentials, fetch URLs, retry, or set billing rates. Enforce request and response limits, reject unsupported input before you send, and store batch results only after every vector is validated.
 
 ## Related
 
-- [SDK Overview](/plugins/sdk-overview) - registration API and subpath reference
-- [Runtime Helpers](/plugins/sdk-runtime) - `api.runtime` and `createPluginRuntimeStore`
-- [Setup and Config](/plugins/sdk-setup) - manifest and setup entry loading
-- [Channel Plugins](/plugins/sdk-channel-plugins) - building the `ChannelPlugin` object
-- [Provider Plugins](/plugins/sdk-provider-plugins) - provider registration and hooks
+- [Plugin SDK overview](/plugins/sdk-overview) - registration API and subpath reference
+- [Plugin runtime helpers](/plugins/sdk-runtime) - `api.runtime` and `createPluginRuntimeStore`
+- [Plugin setup and config](/plugins/sdk-setup) - manifest and setup entry loading
+- [Building channel plugins](/plugins/sdk-channel-plugins) - building the `ChannelPlugin` object
+- [Building provider plugins](/plugins/sdk-provider-plugins) - provider registration and hooks
+- [Decision models](/plugins/sdk-overview/capabilities#decision-models-contract-version-1) - `openclaw/plugin-sdk/decisions` and the typed decision provider contract

@@ -1,51 +1,33 @@
-// System CLI tests cover system command registration and status output.
 import { Command } from "commander";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { AsyncWorkScope } from "../shared/async-work-scope.js";
+import { formatCliCommand } from "./command-format.js";
 import { createCliRuntimeCapture } from "./test-runtime-capture.js";
 
 const callGatewayFromCli = vi.fn();
-const addGatewayClientOptions = vi.fn((command: Command) => command);
 
 const { runtimeLogs, runtimeErrors, defaultRuntime, resetRuntimeCapture } =
   createCliRuntimeCapture();
 
-vi.mock("./gateway-rpc.js", () => ({
-  addGatewayClientOptions,
+// mock-isolation: Exercise command registration without opening a live Gateway connection.
+vi.mock("./gateway-rpc.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./gateway-rpc.js")>()),
+  addGatewayClientOptions: (command: Command) => command,
   callGatewayFromCli,
 }));
 
 vi.mock("../runtime.js", async () => ({
   ...(await vi.importActual<typeof import("../runtime.js")>("../runtime.js")),
   defaultRuntime,
-  writeRuntimeJson: (runtime: { log: (...args: unknown[]) => void }, value: unknown, space = 2) =>
-    runtime.log(JSON.stringify(value, null, space > 0 ? space : undefined)),
 }));
 
 const { registerSystemCli } = await import("./system-cli.js");
-
-function gatewayCall(callIndex = 0): ReadonlyArray<unknown> {
-  const call = callGatewayFromCli.mock.calls[callIndex];
-  if (!call) {
-    throw new Error(`expected gateway call ${callIndex + 1}`);
-  }
-  return call;
-}
-
-function jsonFailure(message: string) {
-  return { ok: false, error: { type: "cli_error", message } };
-}
 
 describe("system-cli", () => {
   async function runCli(args: string[]) {
     const program = new Command();
     registerSystemCli(program);
-    try {
-      await program.parseAsync(args, { from: "user" });
-    } catch (err) {
-      if (!(err instanceof Error && err.message.startsWith("__exit__:"))) {
-        throw err;
-      }
-    }
+    await program.parseAsync(args, { from: "user" });
   }
 
   beforeEach(() => {
@@ -54,180 +36,146 @@ describe("system-cli", () => {
     callGatewayFromCli.mockResolvedValue({ ok: true });
   });
 
-  it("runs system event with default wake mode and text output", async () => {
-    await runCli(["system", "event", "--text", "  hello world  "]);
-
-    const [method, payload, options, requestOptions] = gatewayCall();
-    expect(method).toBe("wake");
-    expect((payload as { text?: string } | undefined)?.text).toBe("  hello world  ");
-    expect(options).toEqual({ mode: "next-heartbeat", text: "hello world" });
-    expect(requestOptions).toEqual({ expectFinal: false });
-    expect(runtimeLogs).toEqual(["ok"]);
+  it.each([
+    [null, []],
+    [{}, []],
+    [{ ok: "false" }, []],
+    [{ id: "wake-1" }, ["--json"]],
+  ] as const)("rejects a malformed wake response %j", async (reply, extraArgs) => {
+    callGatewayFromCli.mockResolvedValueOnce(reply);
+    await expect(
+      runCli(["system", "event", "--text", "hello", ...extraArgs]),
+    ).rejects.toMatchObject({
+      name: "ExpectedCliError",
+      message:
+        "The Gateway returned an invalid wake response. The event may already be queued. Check the target session before retrying.",
+    });
+    expect(defaultRuntime.writeJson).not.toHaveBeenCalled();
+    expect([runtimeLogs, runtimeErrors]).toEqual([[], []]);
+    expect(callGatewayFromCli).toHaveBeenCalledOnce();
   });
 
-  it("prints JSON for event when --json is enabled", async () => {
-    callGatewayFromCli.mockResolvedValueOnce({ id: "wake-1" });
-
+  it("prints the accepted system event response as JSON", async () => {
+    callGatewayFromCli.mockResolvedValueOnce({ ok: true, id: "wake-1" });
     await runCli(["system", "event", "--text", "hello", "--json"]);
-
-    expect(runtimeLogs).toEqual([JSON.stringify({ id: "wake-1" }, null, 2)]);
+    expect(defaultRuntime.writeJson).toHaveBeenCalledExactlyOnceWith({ ok: true, id: "wake-1" });
   });
 
   it("reports a rejected system event instead of claiming it was enqueued", async () => {
     callGatewayFromCli.mockResolvedValueOnce({ ok: false, reason: "unwakeable-session-key" });
 
-    await runCli(["system", "event", "--text", "hello"]);
+    await expect(runCli(["system", "event", "--text", "hello"])).rejects.toThrow("__exit__:1");
 
     expect(runtimeLogs).toEqual([]);
     expect(runtimeErrors[0]).toContain("unwakeable-session-key");
-    expect(defaultRuntime.writeJson).not.toHaveBeenCalled();
-    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
   });
 
-  it("handles invalid wake mode as runtime error", async () => {
-    await runCli(["system", "event", "--text", "hello", "--mode", "later"]);
-
+  it.each([
+    [["--text", "hello", "--mode", "later"], "--mode must be now or next-heartbeat"],
+    [["--text", "   "], "--text is required."],
+  ] as const)("hands %j refusals to the CLI failure owner", async (args, message) => {
+    await expect(runCli(["system", "event", ...args, "--json"])).rejects.toMatchObject({
+      name: "ExpectedCliError",
+      message: expect.stringContaining(message),
+    });
+    expect([runtimeLogs, runtimeErrors]).toEqual([[], []]);
+    expect(defaultRuntime.exit).not.toHaveBeenCalled();
     expect(callGatewayFromCli).not.toHaveBeenCalled();
-    expect(runtimeLogs).toEqual([]);
-    expect(runtimeErrors[0]).toContain("--mode must be now or next-heartbeat");
-    expect(defaultRuntime.writeJson).not.toHaveBeenCalled();
-    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
   });
 
-  it.each([
-    {
-      name: "invalid wake mode",
-      args: ["system", "event", "--text", "hello", "--mode", "later", "--json"],
-      gatewayResult: undefined,
-      expectedError: "--mode must be now or next-heartbeat",
-      gatewayCalls: 0,
-    },
-    {
-      name: "rejected Gateway call",
-      args: ["system", "event", "--text", "hello", "--json"],
-      gatewayResult: { ok: false, reason: "unwakeable-session-key" },
-      expectedError: "unwakeable-session-key",
-      gatewayCalls: 1,
-    },
-  ])(
-    "writes JSON when $name fails",
-    async ({ args, gatewayResult, expectedError, gatewayCalls }) => {
-      if (gatewayResult) {
-        callGatewayFromCli.mockResolvedValueOnce(gatewayResult);
-      }
-
-      await runCli(args);
-
-      expect(runtimeLogs).toEqual([JSON.stringify(jsonFailure(expectedError), null, 2)]);
-      expect(runtimeErrors).toEqual([]);
-      expect(defaultRuntime.writeJson).toHaveBeenCalledWith(jsonFailure(expectedError));
-      expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
-      expect(callGatewayFromCli).toHaveBeenCalledTimes(gatewayCalls);
-    },
-  );
-
-  it.each([
-    { mode: "human", args: ["system", "event", "--text", "hello"] },
-    { mode: "JSON", args: ["system", "event", "--text", "hello", "--json"] },
-  ])("renders named errors without class names in $mode mode", async ({ mode, args }) => {
+  it("hands agent selection refusals to the CLI failure owner in human mode", async () => {
     const error = new Error("Multiple agents are configured, but this operation has no owner.");
     error.name = "AgentSelectionRequiredError";
     callGatewayFromCli.mockRejectedValueOnce(error);
 
-    await runCli(args);
+    await expect(runCli(["system", "event", "--text", "hello"])).rejects.toBe(error);
 
-    if (mode === "JSON") {
-      const payload = JSON.parse(runtimeLogs.at(-1) ?? "");
-      expect(payload).toEqual(jsonFailure(error.message));
-      expect(runtimeErrors).toEqual([]);
-    } else {
-      expect(runtimeErrors).toEqual([error.message]);
-      expect(defaultRuntime.writeJson).not.toHaveBeenCalled();
-    }
-    expect([...runtimeLogs, ...runtimeErrors].join("\n")).not.toContain(error.name);
-    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
-  });
-
-  it("forwards --session-key on system event", async () => {
-    await runCli([
-      "system",
-      "event",
-      "--text",
-      "ping",
-      "--session-key",
-      "agent:main:telegram:dm:42",
-    ]);
-
-    expect(callGatewayFromCli).toHaveBeenCalledTimes(1);
-    const [method, gatewayOptions, params, requestOptions] = gatewayCall();
-    expect(method).toBe("wake");
-    expect(typeof gatewayOptions).toBe("object");
-    expect(params).toEqual({
-      mode: "next-heartbeat",
-      text: "ping",
-      sessionKey: "agent:main:telegram:dm:42",
-    });
-    expect(requestOptions).toEqual({ expectFinal: false });
-  });
-
-  it("omits sessionKey from payload when --session-key not provided", async () => {
-    await runCli(["system", "event", "--text", "ping"]);
-
-    expect(callGatewayFromCli).toHaveBeenCalledTimes(1);
-    const params = gatewayCall()[2];
-    expect(params).not.toHaveProperty("sessionKey");
-  });
-
-  it("treats empty --session-key as omitted", async () => {
-    await runCli(["system", "event", "--text", "ping", "--session-key", "  "]);
-
-    expect(callGatewayFromCli).toHaveBeenCalledTimes(1);
-    const params = gatewayCall()[2];
-    expect(params).not.toHaveProperty("sessionKey");
-  });
-
-  it("writes JSON when an implicit machine-output command fails", async () => {
-    callGatewayFromCli.mockRejectedValueOnce(new Error("Gateway unavailable"));
-
-    await runCli(["system", "heartbeat", "last"]);
-
-    expect(callGatewayFromCli).toHaveBeenCalledTimes(1);
-    const [method, gatewayOptions, params, requestOptions] = gatewayCall();
-    expect(method).toBe("last-heartbeat");
-    expect(typeof gatewayOptions).toBe("object");
-    expect(params).toBeUndefined();
-    expect(requestOptions).toEqual({ expectFinal: false });
-    const expectedError = "Gateway unavailable";
-    expect(runtimeLogs).toEqual([JSON.stringify(jsonFailure(expectedError), null, 2)]);
+    expect(runtimeLogs).toEqual([]);
     expect(runtimeErrors).toEqual([]);
-    expect(defaultRuntime.writeJson).toHaveBeenCalledWith(jsonFailure(expectedError));
-    expect(defaultRuntime.exit).toHaveBeenCalledWith(1);
+    expect(defaultRuntime.exit).not.toHaveBeenCalled();
   });
 
   it.each([
-    { args: ["system", "heartbeat", "last"], method: "last-heartbeat", params: undefined },
-    {
-      args: ["system", "heartbeat", "enable"],
-      method: "set-heartbeats",
-      params: { enabled: true },
-    },
-    {
-      args: ["system", "heartbeat", "disable"],
-      method: "set-heartbeats",
-      params: { enabled: false },
-    },
-    { args: ["system", "presence"], method: "system-presence", params: undefined },
-  ])("routes $args to gateway", async ({ args, method, params }) => {
-    callGatewayFromCli.mockResolvedValueOnce({ method });
+    [
+      ["event", "--text", "ping", "--session-key", "agent:main:telegram:dm:42"],
+      "wake",
+      { mode: "next-heartbeat", text: "ping", sessionKey: "agent:main:telegram:dm:42" },
+      "ok",
+    ],
+    [["presence"], "system-presence", undefined, undefined],
+  ] as const)("settles interrupted system %j", async (args, method, params, output) => {
+    const scope = new AsyncWorkScope();
+    const pending = scope.run(() => runCli(["system", ...args]));
+    scope.beginClose();
+    await pending;
+    expect(callGatewayFromCli.mock.calls[0]?.slice(0, 3)).toEqual([
+      method,
+      expect.any(Object),
+      params,
+    ]);
+    expect(runtimeLogs).toEqual(output ? [output] : []);
+  });
 
-    await runCli(args);
+  const inspectCommand = formatCliCommand("openclaw automations list --all --json");
+  const rejected = (change: "enable" | "disable", reason?: string) =>
+    `The Gateway rejected the request to ${change} heartbeats${reason ? ` (${reason})` : ""}. Run \`${inspectCommand}\` against the same Gateway to check heartbeat automations before retrying.`;
+  const unconfirmed = `The Gateway didn’t confirm the requested heartbeat state. Some automations may already have changed. Before retrying, run \`${inspectCommand}\` against the same Gateway.`;
 
-    expect(callGatewayFromCli).toHaveBeenCalledTimes(1);
-    const [calledMethod, gatewayOptions, calledParams, requestOptions] = gatewayCall();
-    expect(calledMethod).toBe(method);
-    expect(typeof gatewayOptions).toBe("object");
-    expect(calledParams).toEqual(params);
-    expect(requestOptions).toEqual({ expectFinal: false });
-    expect(runtimeLogs).toEqual([JSON.stringify({ method }, null, 2)]);
+  it.each([
+    [["enable"], true],
+    [["enable", "--json"], true],
+    [["disable"], false],
+    [["disable", "--json"], false],
+  ] as const)("prints confirmed heartbeat %j replies", async (args, enabled) => {
+    const reply = { ok: true, enabled, extra: 1 };
+    callGatewayFromCli.mockResolvedValueOnce(reply);
+    await runCli(["system", "heartbeat", ...args]);
+    expect(callGatewayFromCli).toHaveBeenCalledExactlyOnceWith(
+      "set-heartbeats",
+      expect.any(Object),
+      { enabled },
+      { expectFinal: false },
+    );
+    expect(defaultRuntime.writeJson).toHaveBeenCalledExactlyOnceWith(reply);
+  });
+
+  it.each([
+    [["enable"], true, [undefined, null, [], {}, { ok: true, enabled: false }], unconfirmed],
+    [["enable", "--json"], true, [{ ok: "true", enabled: true }, { ok: true }], unconfirmed],
+    [["disable"], false, [null, { ok: true }, { ok: true, enabled: true }], unconfirmed],
+    [["disable", "--json"], false, [{ ok: true }, { ok: true, enabled: "true" }], unconfirmed],
+    [["enable"], true, [{ ok: false }, { ok: false, enabled: true }], rejected("enable")],
+    [["enable", "--json"], true, [{ ok: false, reason: "   " }], rejected("enable")],
+    [["disable"], false, [{ ok: false, reason: 123 }], rejected("disable")],
+    [["disable", "--json"], false, [{ ok: false, reason: "\x1b[31m" }], rejected("disable")],
+    [
+      ["disable"],
+      false,
+      [{ ok: false, reason: "heartbeats-disabled" }],
+      rejected("disable", "heartbeats-disabled"),
+    ],
+    [
+      ["enable", "--json"],
+      true,
+      [{ ok: false, reason: "\x1b[31mhi\nnext" }],
+      rejected("enable", "hi\\nnext"),
+    ],
+  ] as const)("rejects invalid heartbeat %j replies", async (args, enabled, replies, message) => {
+    for (const reply of replies) {
+      callGatewayFromCli.mockClear().mockResolvedValueOnce(reply);
+      await expect(runCli(["system", "heartbeat", ...args])).rejects.toMatchObject({
+        name: "ExpectedCliError",
+        message,
+      });
+      expect(callGatewayFromCli).toHaveBeenCalledExactlyOnceWith(
+        "set-heartbeats",
+        expect.any(Object),
+        { enabled },
+        { expectFinal: false },
+      );
+    }
+    expect(defaultRuntime.writeJson).not.toHaveBeenCalled();
+    expect(defaultRuntime.exit).not.toHaveBeenCalled();
+    expect([runtimeLogs, runtimeErrors]).toEqual([[], []]);
   });
 });

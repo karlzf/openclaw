@@ -1,7 +1,11 @@
 {
   "id": "raft",
+  "categories": ["channels"],
   "name": "Raft",
   "description": "OpenClaw Raft channel plugin for secure CLI wake bridges.",
+  "homepage": "https://raft.build/",
+  "privacyPolicyUrl": "https://raft.build/privacy/",
+  "termsOfServiceUrl": "https://raft.build/terms/",
   "activation": {
     "onStartup": false
   },

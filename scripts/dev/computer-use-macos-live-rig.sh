@@ -1,6 +1,15 @@
-#!/usr/bin/env bash
+#!/bin/bash
+
+if [[ ${OSTYPE:-} == darwin* && $BASH != /bin/bash ]] && ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3))); then
+  exec /bin/bash "$0" "$@"
+fi
 
 set -euo pipefail
+umask 077
+
+
+unset OPENCLAW_GATEWAY_TOKEN OPENCLAW_GATEWAY_PASSWORD OPENCLAW_GATEWAY_URL OPENCLAW_GATEWAY_PORT
+unset OPENCLAW_CONFIG_PATH OPENCLAW_STATE_DIR OPENCLAW_PROFILE OPENCLAW_HOME OPENCLAW_AGENT_DIR
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
@@ -35,6 +44,19 @@ validate_provider() {
     peekaboo | cua) ;;
     *) fail "provider must be peekaboo or cua" ;;
   esac
+}
+
+validate_preparation() {
+  local profile="$1" port="$2" scratch="$3"
+  [[ "$profile" =~ ^[A-Za-z0-9][A-Za-z0-9_-]+$ ]] ||
+    fail "profile must contain only letters, digits, underscores, and dashes"
+  case "$profile" in
+    default | main | local) fail "choose a fresh, explicitly isolated profile" ;;
+  esac
+  [[ "$port" =~ ^[0-9]+$ ]] || fail "port must be numeric"
+  ((port >= 1024 && port <= 65535)) || fail "port must be between 1024 and 65535"
+  ((port != 18789)) || fail "port 18789 belongs to the operator gateway"
+  [[ "$scratch" = /* ]] || fail "scratch path must be absolute"
 }
 
 require_unoccupied_port() {
@@ -143,6 +165,45 @@ NODE
   esac
 }
 
+write_rig_configs() {
+
+  node - "$@" <<'NODE'
+const { randomBytes } = require("node:crypto");
+const fs = require("node:fs");
+const [platform, portRaw, gatewayPath, clientPath] = process.argv.slice(2);
+const port = Number(portRaw);
+const token = randomBytes(32).toString("hex");
+const nodes = { commands: { allow: ["computer.act"] } };
+const gateway = {
+  gateway: {
+    mode: "local",
+    port,
+    bind: "loopback",
+    auth: { mode: "token", token },
+    nodes,
+  },
+};
+const client = {
+  gateway: {
+    mode: "remote",
+    remote: { transport: "direct", url: `ws://127.0.0.1:${port}`, token },
+  },
+};
+if (platform === "linux") {
+  nodes.pairing = { autoApproveLocal: true, sshVerify: false };
+  client.browser = { enabled: false };
+  client.nodeHost = { browserProxy: { enabled: false } };
+  client.plugins = { entries: { "cua-computer": { enabled: true } } };
+} else {
+  client.gateway.port = port;
+  client.gateway.nodes = nodes;
+}
+for (const [file, config] of [[gatewayPath, gateway], [clientPath, client]]) {
+  fs.writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+}
+NODE
+}
+
 prepare() {
   [[ $# -ge 4 && $# -le 5 ]] || { usage; exit 2; }
   local profile="$1"
@@ -151,15 +212,7 @@ prepare() {
   local scratch="$4"
   local provider="${5:-peekaboo}"
 
-  [[ "$profile" =~ ^[A-Za-z0-9][A-Za-z0-9_-]+$ ]] ||
-    fail "profile must contain only letters, digits, underscores, and dashes"
-  case "$profile" in
-    default | main | local) fail "choose a fresh, explicitly isolated profile" ;;
-  esac
-  [[ "$port" =~ ^[0-9]+$ ]] || fail "port must be numeric"
-  ((port >= 1024 && port <= 65535)) || fail "port must be between 1024 and 65535"
-  ((port != 18789)) || fail "port 18789 belongs to the operator gateway"
-  [[ "$scratch" = /* ]] || fail "scratch path must be absolute"
+  validate_preparation "$profile" "$port" "$scratch"
   validate_provider "$provider"
   require_unoccupied_port "$port"
 
@@ -189,30 +242,7 @@ prepare() {
   local staged_app_config="$scratch/app.json"
   local gateway_config="$scratch/gateway.json"
 
-  node - "$port" >"$gateway_config" <<'NODE'
-const port = Number(process.argv[2]);
-process.stdout.write(`${JSON.stringify({
-  gateway: {
-    mode: "local",
-    port,
-    auth: { mode: "none" },
-    nodes: { commands: { allow: ["computer.act"] } },
-  },
-}, null, 2)}\n`);
-NODE
-
-  node - "$port" >"$staged_app_config" <<'NODE'
-const port = Number(process.argv[2]);
-process.stdout.write(`${JSON.stringify({
-  gateway: {
-    mode: "remote",
-    port,
-    auth: { mode: "none" },
-    nodes: { commands: { allow: ["computer.act"] } },
-    remote: { transport: "direct", url: `ws://127.0.0.1:${port}` },
-  },
-}, null, 2)}\n`);
-NODE
+  write_rig_configs macos "$port" "$gateway_config" "$staged_app_config"
 
   mkdir -p "$app_state"
   cp "$staged_app_config" "$app_config"
@@ -246,15 +276,7 @@ prepare_linux() {
   local scratch="$3"
 
   require_linux_x11
-  [[ "$profile" =~ ^[A-Za-z0-9][A-Za-z0-9_-]+$ ]] ||
-    fail "profile must contain only letters, digits, underscores, and dashes"
-  case "$profile" in
-    default | main | local) fail "choose a fresh, explicitly isolated profile" ;;
-  esac
-  [[ "$port" =~ ^[0-9]+$ ]] || fail "port must be numeric"
-  ((port >= 1024 && port <= 65535)) || fail "port must be between 1024 and 65535"
-  ((port != 18789)) || fail "port 18789 belongs to the operator gateway"
-  [[ "$scratch" = /* ]] || fail "scratch path must be absolute"
+  validate_preparation "$profile" "$port" "$scratch"
   require_unoccupied_port "$port"
 
   git -C "$repo_root" diff --quiet -- src packages extensions scripts ||
@@ -266,38 +288,7 @@ prepare_linux() {
   mkdir -p "$scratch/agent-state" "$scratch/cli-state" "$scratch/gateway-state" "$scratch/node-state"
   local gateway_config="$scratch/gateway.json"
   local node_config="$scratch/node.json"
-  local gateway_token
-  gateway_token="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("hex"))')"
-
-  node - "$port" "$gateway_token" >"$gateway_config" <<'NODE'
-const port = Number(process.argv[2]);
-const token = process.argv[3];
-process.stdout.write(`${JSON.stringify({
-  gateway: {
-    mode: "local",
-    port,
-    auth: { mode: "token", token },
-    nodes: {
-      commands: { allow: ["computer.act"] },
-      pairing: { autoApproveLocal: true, sshVerify: false },
-    },
-  },
-}, null, 2)}\n`);
-NODE
-
-  node - "$port" "$gateway_token" >"$node_config" <<'NODE'
-const port = Number(process.argv[2]);
-const token = process.argv[3];
-process.stdout.write(`${JSON.stringify({
-  gateway: {
-    mode: "remote",
-    remote: { transport: "direct", url: `ws://127.0.0.1:${port}`, token },
-  },
-  browser: { enabled: false },
-  nodeHost: { browserProxy: { enabled: false } },
-  plugins: { entries: { "cua-computer": { enabled: true } } },
-}, null, 2)}\n`);
-NODE
+  write_rig_configs linux "$port" "$gateway_config" "$node_config"
 
   node - "$repo_root" "$profile" "$port" "$gateway_config" "$scratch/gateway-state" \
     "$scratch/agent-state" "$node_config" "$scratch/node-state" "$DISPLAY" >"$scratch/rig.json" <<'NODE'
@@ -328,13 +319,11 @@ run_gateway() {
   [[ $# -eq 1 ]] || { usage; exit 2; }
   load_rig "$1"
   require_unoccupied_port "$OPENCLAW_CU_RIG_PORT"
-  local auth_mode="none"
-  [[ "$OPENCLAW_CU_RIG_PLATFORM" == "linux" ]] && auth_mode="token"
   exec env \
     OPENCLAW_CONFIG_PATH="$OPENCLAW_CU_RIG_GATEWAY_CONFIG" \
     OPENCLAW_STATE_DIR="$OPENCLAW_CU_RIG_GATEWAY_STATE" \
     node "$repo_root/scripts/run-node.mjs" --profile "$OPENCLAW_CU_RIG_PROFILE" \
-      gateway run --port "$OPENCLAW_CU_RIG_PORT" --auth "$auth_mode" --verbose
+      gateway run --port "$OPENCLAW_CU_RIG_PORT" --auth token --bind loopback --verbose
 }
 
 run_app() {
@@ -371,19 +360,44 @@ run_fixture() {
   [[ "$OPENCLAW_CU_RIG_PLATFORM" == "linux" ]] || fail "fixture is available only for Linux rigs"
   require_linux_x11
   [[ "$DISPLAY" == "$OPENCLAW_CU_RIG_DISPLAY" ]] || fail "DISPLAY does not match rig state"
-  command -v python3 >/dev/null || fail "python3 is required for the Linux proof fixture"
+  command -v gjs >/dev/null || fail "install gjs and the GTK 3 introspection bindings for the Linux proof fixture"
   command -v xmessage >/dev/null || fail "xmessage is required for the Linux proof sentinel"
 
   local target_title="$2"
   local sentinel_title="$3"
   local before_text="$4"
   local target_pid sentinel_pid target_window sentinel_window
-  python3 "$repo_root/scripts/dev/computer-use-linux-x11-fixture.py" \
-    --title "$target_title" --text "$before_text" &
+  # GLib gives CHARSET precedence over LC_CTYPE, but shell arguments use the character locale.
+  CHARSET="" gjs -c '
+    imports.gi.versions.Gtk = "3.0";
+    const { GLib, Gtk } = imports.gi;
+    Gtk.init(null);
+    // GJS treats ARGV as UTF-8. Select the character category independently:
+    // another missing category can make GTK discard an otherwise valid LC_CTYPE.
+    const gettext = imports.gettext;
+    gettext.setlocale(gettext.LocaleCategory.CTYPE, "");
+    const [, localeCharset] = GLib.get_charset();
+    const charset = ["ASCII", "US-ASCII", "ANSI_X3.4-1968"].includes(localeCharset.toUpperCase())
+      ? "UTF-8" : localeCharset;
+    const [, fields] = GLib.file_get_contents("/dev/stdin");
+    const sep = fields.indexOf(0);
+    const title = imports.byteArray.toString(fields.subarray(0, sep), charset);
+    const text = imports.byteArray.toString(fields.subarray(sep + 1), charset);
+    const window = new Gtk.Window({ title, default_width: 520, default_height: 180 });
+    const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 12, border_width: 24 });
+    box.pack_start(new Gtk.Label({ label: "Background-edit target", xalign: 0 }), false, false, 0);
+    box.pack_start(new Gtk.Entry({ name: "Editor", text, activates_default: false }), false, false, 0);
+    window.add(box);
+    window.connect("destroy", () => Gtk.main_quit());
+    window.show_all();
+    Gtk.main();
+  ' < <(printf '%s\0%s' "$target_title" "$before_text") &
   target_pid=$!
   xmessage -title "$sentinel_title" "This window must remain frontmost during proof." &
   sentinel_pid=$!
-  trap 'kill "$target_pid" "$sentinel_pid" >/dev/null 2>&1 || true' EXIT INT TERM
+  trap 'kill "$target_pid" "$sentinel_pid" >/dev/null 2>&1 || true' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   for _ in {1..100}; do
     target_window="$(xdotool search --name "$target_title" 2>/dev/null | head -n 1 || true)"
@@ -394,17 +408,21 @@ run_fixture() {
   [[ -n "$target_window" && -n "$sentinel_window" ]] || fail "fixture windows did not appear"
   xdotool windowactivate --sync "$sentinel_window"
   echo "fixture ready: target=$target_window sentinel=$sentinel_window"
-  wait "$target_pid"
+  local status=0
+  wait "$target_pid" || status=$?
+  kill "$sentinel_pid" 2>/dev/null || true
+  wait "$sentinel_pid" 2>/dev/null || true
+  trap - EXIT INT TERM
+  return "$status"
 }
 
 run_nodes() {
   [[ $# -eq 1 ]] || { usage; exit 2; }
   local scratch="$1"
   load_rig "$scratch"
-  # A paired operator device is pinned to the scopes of its first connect, and
-  # later widening needs an approval this rig cannot reach. The CLI therefore
-  # keeps its own identity here; the proof client stays in agent-state, where it
-  # is admitted unpaired as a local backend and keeps operator.write.
+
+
+
   exec env \
     OPENCLAW_CONFIG_PATH="$OPENCLAW_CU_RIG_GATEWAY_CONFIG" \
     OPENCLAW_STATE_DIR="$scratch/cli-state" \

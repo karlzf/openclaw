@@ -1,89 +1,122 @@
-// Session-owned virtualizer lifecycle for chat transcripts.
-import type { ReactiveController, ReactiveControllerHost, TemplateResult } from "lit";
 import { areUiSessionKeysEquivalent } from "../../../lib/sessions/session-key.ts";
 import {
   getChatSessionScrollPosition,
   saveChatSessionScrollPosition,
   type ChatScrollToEndOptions,
-  type ChatSessionScrollPosition,
 } from "../scroll.ts";
-import type { ChatTranscriptSession, TranscriptCallbacks } from "./chat-transcript-session.ts";
-import { ChatSessionVirtualizerHost } from "./chat-transcript-virtualizer-host.ts";
+import type { SearchTablePans } from "./chat-search-table-pans.ts";
+import { ChatTranscriptHost } from "./chat-transcript-host.ts";
+import type { ChatSessionScrollPosition } from "./chat-transcript-scroll-events.ts";
+import type {
+  ChatTranscriptSession,
+  TranscriptCallbacks,
+  TranscriptMessageTarget,
+} from "./chat-transcript-session.ts";
 
-export class ChatTranscriptController implements ReactiveController {
-  private activeSessionKey: string | null = null;
-  private sessionVirtualizer: ChatSessionVirtualizerHost | null = null;
-  private connected = false;
+export type ChatTranscript = ReturnType<typeof createChatTranscript>;
 
-  constructor(
-    private readonly host: ReactiveControllerHost,
-    private readonly callbacks: TranscriptCallbacks = {},
-  ) {
-    host.addController(this);
-  }
-
-  get renderedSessionKey(): string | null {
-    return this.activeSessionKey;
-  }
-
-  renderSession(
-    paneId: string,
-    sessionKey: string,
-    render: (transcript: ChatTranscriptSession) => TemplateResult,
-  ): TemplateResult {
-    if (
-      !this.sessionVirtualizer ||
-      this.activeSessionKey === null ||
-      !areUiSessionKeysEquivalent(this.activeSessionKey, sessionKey)
-    ) {
-      this.sessionVirtualizer?.dispose();
-      const savedPosition = getChatSessionScrollPosition(paneId, sessionKey);
-      const initialOffset = savedPosition?.anchorToEnd ? null : (savedPosition?.scrollTop ?? null);
-      this.activeSessionKey = sessionKey;
-      this.sessionVirtualizer = new ChatSessionVirtualizerHost(
-        this.host,
-        initialOffset,
-        (position) => saveChatSessionScrollPosition(paneId, sessionKey, position),
-        this.callbacks,
-      );
-      if (this.connected) {
-        this.sessionVirtualizer.connect();
-      }
+export function createChatTranscript(
+  scrollPaneId: () => string,
+  callbacks: TranscriptCallbacks = {},
+) {
+  let activeSessionKey: string | null = null;
+  let host: ChatTranscriptHost | null = null;
+  let connected = false;
+  const listeners = new Set<() => void>();
+  const publish = () => {
+    for (const listener of listeners) {
+      listener();
     }
-    return render(this.sessionVirtualizer);
-  }
+  };
 
-  get isProgrammaticScroll(): boolean {
-    return this.sessionVirtualizer?.isProgrammaticScroll ?? false;
-  }
-
-  scrollToEnd(options: ChatScrollToEndOptions = {}): boolean {
-    return this.sessionVirtualizer?.scrollToEnd(options) ?? false;
-  }
-
-  scrollToOffset(offset: number, onSettled?: (position: ChatSessionScrollPosition) => void): void {
-    this.sessionVirtualizer?.restoreScrollOffset(offset, onSettled);
-  }
-
-  revealMessage(messageId: string): boolean {
-    return this.sessionVirtualizer?.revealMessage(messageId) ?? false;
-  }
-
-  get scrollElement(): HTMLDivElement | null {
-    return this.sessionVirtualizer?.scrollElement ?? null;
-  }
-
-  hostConnected(): void {
-    this.connected = true;
-    this.sessionVirtualizer?.connect();
-  }
-
-  hostUpdated(): void {
-    this.sessionVirtualizer?.update();
-  }
-
-  hostDisconnected(): void {
-    this.connected = false;
-    this.sessionVirtualizer?.disconnect();
-  }
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    get renderedSessionKey(): string | null {
+      return activeSessionKey;
+    },
+    renderSession<T>(sessionKey: string, render: (transcript: ChatTranscriptSession) => T): T {
+      if (!host || !areUiSessionKeysEquivalent(activeSessionKey, sessionKey)) {
+        host?.dispose();
+        const paneId = scrollPaneId();
+        const savedPosition = getChatSessionScrollPosition(paneId, sessionKey);
+        activeSessionKey = sessionKey;
+        host = new ChatTranscriptHost(
+          publish,
+          savedPosition?.anchorToEnd ? null : (savedPosition ?? null),
+          (position) => saveChatSessionScrollPosition(paneId, sessionKey, position),
+          callbacks,
+        );
+        if (connected) {
+          host.connect();
+        }
+      }
+      return render(host);
+    },
+    get continuesReading(): boolean {
+      return host?.position.readerActive ?? false;
+    },
+    get isProgrammaticScroll(): boolean {
+      return host?.isProgrammaticScroll ?? false;
+    },
+    get hasMessageRows(): boolean {
+      return host?.hasMessageRows ?? false;
+    },
+    get startDistance(): number {
+      return host?.startDistance ?? 0;
+    },
+    get readingRow() {
+      return host?.readingRow ?? {};
+    },
+    get isPositionSettled(): boolean {
+      return host?.isPositionSettled ?? false;
+    },
+    get isFramePlaced(): boolean {
+      return host?.isFramePlaced ?? false;
+    },
+    scrollToEnd(options: ChatScrollToEndOptions = {}): boolean {
+      return host?.scrollToEnd(options) ?? false;
+    },
+    scrollToOffset(
+      offset: number,
+      onSettled?: (position: ChatSessionScrollPosition) => void,
+    ): void {
+      host?.restoreScrollOffset(offset, onSettled);
+    },
+    trackSearchTables(pans: SearchTablePans): void {
+      if (host) {
+        host.searchReturn.tablePans = pans;
+      }
+    },
+    revealMessage(target: TranscriptMessageTarget): boolean {
+      return host?.revealMessage(target) ?? false;
+    },
+    cancelScroll(): void {
+      host?.cancelScroll();
+    },
+    get scrollElement(): HTMLDivElement | null {
+      return host?.scrollElement ?? null;
+    },
+    get messageElements() {
+      return host?.messageElements;
+    },
+    syncViewportGeometry(): void {
+      host?.syncViewportGeometry();
+    },
+    start(this: void): void {
+      connected = true;
+      host?.connect();
+    },
+    update(this: void): void {
+      host?.update();
+    },
+    dispose(this: void): void {
+      connected = false;
+      host?.disconnect();
+    },
+  };
 }

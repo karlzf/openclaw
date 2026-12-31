@@ -13,13 +13,16 @@ generation.
 | Property | Value                                                                           |
 | -------- | ------------------------------------------------------------------------------- |
 | Provider | `fal`                                                                           |
-| Auth     | `FAL_KEY` (canonical; `FAL_API_KEY` also works as a fallback)                   |
+| Auth     | `FAL_KEY` (preferred; `FAL_API_KEY` also works as a fallback)                   |
 | API      | fal model endpoints (`https://fal.run`; video jobs use `https://queue.fal.run`) |
 | Base URL | Override with `models.providers.fal.baseUrl`                                    |
 
 ## Getting started
 
 <Steps>
+  <Step title="Get an API key">
+    Create a key at [fal.ai/dashboard/keys](https://fal.ai/dashboard/keys).
+  </Step>
   <Step title="Set the API key">
     ```bash
     openclaw onboard --auth-choice fal-api-key
@@ -49,62 +52,82 @@ generation.
 
 ## Image generation
 
-The bundled `fal` image-generation provider defaults to
-`fal/fal-ai/flux/dev`.
+The default model is `fal/fal-ai/flux/dev`. Other fal image model ids also work and behave like Flux.
 
-| Capability     | Value                                                              |
-| -------------- | ------------------------------------------------------------------ |
-| Max images     | 4 per request; Krea 2: 1 per request                               |
-| Size overrides | `1024x1024`, `1024x1536`, `1536x1024`, `1024x1792`, `1792x1024`    |
-| Aspect ratio   | Supported everywhere except Flux image-to-image                    |
-| Resolution     | `1K`, `2K`, `4K` (per-model limits below)                          |
-| Output format  | `png` (default) or `jpeg`; Krea 2 rejects `outputFormat` overrides |
+| Capability     | Value                                                                                   |
+| -------------- | --------------------------------------------------------------------------------------- |
+| Max images     | 4 per request; Krea 2: 1 per request                                                    |
+| Size overrides | `1024x1024`, `1024x1536`, `1536x1024`, `1024x1792`, `1792x1024`                         |
+| Aspect ratio   | Supported everywhere except Flux image-to-image                                         |
+| Resolution     | `1K`, `2K`, `4K` (per-model limits below)                                               |
+| Output format  | `png` (default) or `jpeg`. GPT Image 2.5 also supports `webp`. Krea 2 ignores overrides |
 
-Edit requests (reference images via the shared `image` / `images` parameters)
-route to a per-model edit endpoint with per-model reference limits:
+Edits with reference images have per-model limits:
 
-| Model family              | Model ref after `fal/`                 | Edit endpoint     | Max reference images |
-| ------------------------- | -------------------------------------- | ----------------- | -------------------- |
-| Flux and other fal models | `fal-ai/flux/dev` (default)            | `/image-to-image` | 1                    |
-| GPT Image                 | `openai/gpt-image-*`                   | `/edit`           | 10                   |
-| Grok Imagine              | `xai/grok-imagine-image`               | `/edit`           | 3                    |
-| Nano Banana (legacy)      | `fal-ai/nano-banana`                   | `/edit`           | 3                    |
-| Nano Banana 2             | `fal-ai/nano-banana-*`                 | `/edit`           | 14                   |
-| Nano Banana 2 Lite        | `google/nano-banana-2-lite`            | `/edit`           | 14                   |
-| Krea 2                    | `krea/v2/{medium,large}/text-to-image` | none (style refs) | 10 style references  |
+| Model family              | Model ref after `fal/`                                | Max reference images |
+| ------------------------- | ----------------------------------------------------- | -------------------- |
+| Flux and other fal models | `fal-ai/flux/dev` (default)                           | 1                    |
+| GPT Image 2.5             | `openai/gpt-image-2.5/{flare,sunburst}/text-to-image` | 16                   |
+| Older GPT Image           | `openai/gpt-image-*`                                  | 10                   |
+| Grok Imagine              | `xai/grok-imagine-image`                              | 3                    |
+| Nano Banana (legacy)      | `fal-ai/nano-banana`                                  | 3                    |
+| Nano Banana 2             | `fal-ai/nano-banana-*`                                | 14                   |
+| Nano Banana 2 Lite        | `google/nano-banana-2-lite`                           | 14                   |
+| Krea 2                    | `krea/v2/{medium,large}/text-to-image`                | 10 style references  |
 
-<Warning>
-Flux image-to-image requests do **not** support `aspectRatio` overrides. GPT
-Image and Nano Banana 2 edit requests use fal's `/edit` endpoint and accept
-aspect-ratio hints. Nano Banana 2 also accepts extra-native wide/tall ratios
-such as `4:1`, `1:4`, `8:1`, and `1:8`; Krea 2 validates its own smaller
-aspect-ratio subset. Grok Imagine has its own ratio list (including `2:1`,
-`20:9`, `19.5:9`, and their inverses) and only accepts `1K`/`2K` resolutions;
-legacy Nano Banana and Nano Banana 2 Lite reject `resolution` overrides.
-</Warning>
+Size and shape limits:
 
-Krea 2 models use fal's native Krea payload schema. OpenClaw sends
-`aspect_ratio`, `creativity`, and `image_style_references` instead of the
-generic `image_size` / edit-endpoint payload used by Flux. The model refs are:
+- **Flux edits** reject `size`, `aspectRatio`, and `resolution`.
+- **Nano Banana 2** also accepts `4:1`, `1:4`, `8:1`, and `1:8`. For
+  `fal-ai/nano-banana-2` and its `/edit` endpoint, `size` selects the closest native
+  aspect ratio rather than a pixel-size preset: `1080x1350` selects `4:5`. An
+  explicit `aspectRatio` takes precedence. `size=auto` does not force an aspect
+  ratio, and a size hint does not guarantee exact output pixels.
+- **Grok Imagine** accepts ratios such as `2:1`, `20:9`, and `19.5:9`, and only `1K` or `2K`.
+- **Legacy Nano Banana** and **Nano Banana 2 Lite** reject `resolution`.
 
-- `fal/krea/v2/medium/text-to-image`
-- `fal/krea/v2/large/text-to-image`
+### GPT Image 2.5
 
-Use Medium for faster expressive illustration, anime, painting, and artistic
-styles. Use Large for slower photoreal, raw texture, film grain, and detailed
-looks. Krea defaults to `fal.creativity: "medium"`; supported values are
-`raw`, `low`, `medium`, and `high`.
+Select either variant:
 
-Krea 2 exposes aspect ratio, not `image_size`, in fal's request schema. Prefer
-`aspectRatio`; OpenClaw maps `size` to the closest supported Krea aspect ratio
-and rejects `resolution` for Krea rather than dropping it.
+- `fal/openai/gpt-image-2.5/flare/text-to-image`
+- `fal/openai/gpt-image-2.5/sunburst/text-to-image`
 
-Use `outputFormat: "png"` when you want PNG output from fal models that expose
-`output_format`. fal does not declare an explicit transparent-background
-control in OpenClaw, so `background: "transparent"` is reported as an ignored
-override for fal models.
-Krea 2 endpoints do not expose an `output_format` request field through fal, so
-OpenClaw rejects `outputFormat` overrides for Krea requests.
+References use the matching `/edit` model. You can also select
+`fal/openai/gpt-image-2.5/flare/edit` or `fal/openai/gpt-image-2.5/sunburst/edit`
+directly.
+
+| Option        | Values                                                                                                                                           |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `quality`     | `low`, `medium`, `high` (default), `xhigh`, `max`, `auto`                                                                                        |
+| `background`  | `transparent` (with `png` or `webp` output), `opaque`, `auto`                                                                                    |
+| `size`        | `auto`, or dimensions such as `1536x864`: divisible by 16, edges up to 3840 pixels, 655,360-8,294,400 total pixels, aspect ratio from 1:3 to 3:1 |
+| `aspectRatio` | Converted to valid dimensions, for example `3:2` becomes `1536x1024`                                                                             |
+| `resolution`  | Not supported                                                                                                                                    |
+
+```bash
+openclaw infer image generate \
+  --model fal/openai/gpt-image-2.5/flare/text-to-image \
+  --prompt "A simple red circle sticker" \
+  --quality low --size 1024x1024 --json
+
+openclaw infer image edit \
+  --model fal/openai/gpt-image-2.5/sunburst/edit \
+  --file /path/to/reference.png \
+  --prompt "Keep the shape and change the color to blue" \
+  --quality low --size auto --json
+```
+
+### Krea 2
+
+- `fal/krea/v2/medium/text-to-image`: faster; illustration, anime, painting, and artistic styles
+- `fal/krea/v2/large/text-to-image`: slower; photoreal, raw texture, film grain, and detailed looks
+
+`fal.creativity` accepts `raw`, `low`, `medium` (default), and `high`. Use
+`aspectRatio` to set the shape. OpenClaw maps `size` to the closest supported
+ratio. Krea 2 does not support `resolution` or `outputFormat`. If you request
+an output format, OpenClaw reports the ignored setting and generates the image
+in Krea's default format.
 
 To use Krea 2 Medium:
 
@@ -124,14 +147,7 @@ To use Krea 2 Medium:
 
 ## Video generation
 
-The bundled `fal` video-generation provider defaults to
-`fal/fal-ai/minimax/video-01-live`.
-
-| Capability | Value                                                              |
-| ---------- | ------------------------------------------------------------------ |
-| Modes      | Text-to-video, single-image reference, Seedance reference-to-video |
-| Runtime    | Queue-backed submit/status/result flow for long-running jobs       |
-| Timeout    | 20 minutes per job by default; status polled every 5 seconds       |
+The default model is `fal/fal-ai/minimax/video-01-live`. Jobs time out after 20 minutes by default.
 
 <AccordionGroup>
   <Accordion title="Available video models">
@@ -149,19 +165,37 @@ The bundled `fal` video-generation provider defaults to
     - `fal/fal-ai/wan/v2.2-a14b/text-to-video`
     - `fal/fal-ai/wan/v2.2-a14b/image-to-video`
 
-    **Seedance 2.0:**
+    **Seedance:** `fal/bytedance/seedance-<version>/<mode>`, for example
+    `fal/bytedance/seedance-2.6/flash/text-to-video`
 
-    - `fal/bytedance/seedance-2.0/fast/text-to-video`
-    - `fal/bytedance/seedance-2.0/fast/image-to-video`
-    - `fal/bytedance/seedance-2.0/fast/reference-to-video`
-    - `fal/bytedance/seedance-2.0/text-to-video`
-    - `fal/bytedance/seedance-2.0/image-to-video`
-    - `fal/bytedance/seedance-2.0/reference-to-video`
+    - `<version>`: `2.0`, `2.0/fast`, `2.0/mini`, `2.0/us`, `2.5`, `2.5/flash`, `2.5/us`, `2.6`, or `2.6/flash`
+    - `<mode>`: `text-to-video`, `image-to-video`, or `reference-to-video`
 
-    MiniMax Live and HeyGen requests send only the prompt plus an optional
-    single reference image; other overrides are not forwarded. Seedance models
-    accept `aspectRatio`, `size`, `resolution`, durations of 4-15 seconds, and
-    an audio toggle.
+    Use a `text-to-video` model for a prompt alone. The
+    `image-to-video` models need one starting image. For a video reference,
+    choose a Seedance `reference-to-video` model. OpenClaw skips models that do not fit
+    and tries the next configured fallback.
+
+    HeyGen accepts only a prompt; it rejects reference images. MiniMax Live accepts a prompt
+    and one optional reference image. Both ignore other settings, including `durationSeconds`.
+
+    OpenClaw picks the nearest supported duration and reports settings that it ignored:
+
+    | Family | OpenClaw duration choices | Resolutions | Audio toggle |
+    | --- | --- | --- | --- |
+    | [Kling v2.1 master](https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=fal-ai/kling-video/v2.1/master/text-to-video) | 5 or 10 seconds | Ignored | Ignored |
+    | [Wan v2.2 a14b](https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=fal-ai/wan/v2.2-a14b/text-to-video) | Whole seconds from 2 to 10 | `480p`, `580p`, `720p` | Ignored |
+    | [Seedance 2.0](https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=bytedance/seedance-2.0/text-to-video), 2.0 US | Whole seconds from 4 to 15 | `480p`, `720p`, `1080p`, `4k` | Supported |
+    | [Seedance 2.0 fast](https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=bytedance/seedance-2.0/fast/text-to-video), 2.0 mini | Whole seconds from 4 to 15 | `480p`, `720p` | Supported |
+    | [Seedance 2.5](https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=bytedance/seedance-2.5/text-to-video), 2.5 US | Whole seconds from 4 to 30 | `480p`, `720p`, `1080p`, `4k` | Supported |
+    | [Seedance 2.5 Flash](https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=bytedance/seedance-2.5/flash/text-to-video) | Whole seconds from 4 to 30 | `480p`, `720p` | Supported |
+    | [Seedance 2.6](https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=bytedance/seedance-2.6/text-to-video) | Whole seconds from 4 to 30 | `720p`, `1080p`, `4k` | Supported |
+    | [Seedance 2.6 Flash](https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=bytedance/seedance-2.6/flash/text-to-video) | Whole seconds from 4 to 30 | `720p`, `1080p` | Supported |
+
+    Seedance 2.5 and 2.6 `image-to-video` ignore `aspectRatio`.
+
+    Custom models that are not listed here receive `size`, `aspectRatio`, `resolution`, and
+    `durationSeconds` unchecked.
 
   </Accordion>
 
@@ -222,15 +256,14 @@ The bundled `fal` video-generation provider defaults to
 
 ## Music generation
 
-The bundled `fal` plugin also registers a music-generation provider for the
-shared `music_generate` tool.
+| Model                                      | Formats  | Duration      | Lyrics | Instrumental |
+| ------------------------------------------ | -------- | ------------- | ------ | ------------ |
+| `fal/fal-ai/minimax-music/v2.6` (default)  | mp3, wav | Automatic     | Yes    | Yes          |
+| `fal/fal-ai/ace-step/prompt-to-audio`      | wav      | 5–240 seconds | No     | Yes          |
+| `fal/fal-ai/stable-audio-25/text-to-audio` | wav      | 1–190 seconds | No     | No           |
 
-| Capability    | Value                                                                                                                    |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Default model | `fal/fal-ai/minimax-music/v2.6`                                                                                          |
-| Models        | `fal-ai/minimax-music/v2.6` (mp3), `fal-ai/ace-step/prompt-to-audio` (wav), `fal-ai/stable-audio-25/text-to-audio` (wav) |
-| Max duration  | 240 seconds                                                                                                              |
-| Runtime       | Synchronous request plus generated audio download                                                                        |
+MiniMax does not accept lyrics and instrumental mode in the same request, and rejects
+`durationSeconds`. The `music_generate` tool accepts whole seconds only.
 
 Use fal as the default music provider:
 
@@ -248,18 +281,8 @@ Use fal as the default music provider:
 }
 ```
 
-`fal-ai/minimax-music/v2.6` supports explicit lyrics and instrumental mode,
-but not both in the same request. ACE-Step and Stable Audio are
-prompt-to-audio endpoints; choose them with the `model` override when you want
-those model families. ACE-Step rejects explicit lyrics; Stable Audio rejects
-both lyrics and instrumental mode.
-
-<Tip>
-The tables and accordions above cover the model families the bundled fal
-provider special-cases. Other fal image endpoint ids can still be selected as
-the image model; they are treated like Flux (generic `image_size` payload, one
-reference image via `/image-to-image`).
-</Tip>
+If you use a custom relay, it must return public audio URLs. Private or internal URLs are
+rejected; return a short-lived signed HTTPS URL on a public host instead.
 
 ## Related
 

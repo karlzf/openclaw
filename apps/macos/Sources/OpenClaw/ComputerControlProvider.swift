@@ -5,13 +5,21 @@ enum ComputerControlProvider: String, CaseIterable, Sendable {
     case peekaboo
     case cua
 
+    var supportsPerAppControl: Bool {
+        if #available(macOS 27, *) { return self == .peekaboo }
+        return false
+    }
+
+    /// Peekaboo lives in this process; reading its advertisement does not restart the provider.
+    private static let peekabooGeneration = "peekaboo-v2:\(UUID().uuidString.lowercased())"
+
     static var peekabooComputerUseDescriptor: OpenClawProtocol.AnyCodable {
         OpenClawProtocol.AnyCodable([
             "contractVersion": 2,
             "provider": [
                 "id": "peekaboo",
                 "label": "Peekaboo",
-                "generation": "peekaboo-v2:\(UUID().uuidString.lowercased())",
+                "generation": peekabooGeneration,
             ],
             "actions": [
                 "screenshot",
@@ -44,7 +52,7 @@ enum ComputerControlProvider: String, CaseIterable, Sendable {
             "observations": ["image", "accessibility"],
             "features": [
                 "recording": false,
-                "agentCursor": false,
+                "agentCursor": true,
                 "multiDisplay": true,
             ],
         ] as [String: Any])
@@ -61,13 +69,6 @@ enum ComputerControlProvider: String, CaseIterable, Sendable {
         else { return .peekaboo }
         if provider == .cua, !cuaAvailable { return .peekaboo }
         return provider
-    }
-
-    var displayName: String {
-        switch self {
-        case .peekaboo: "Peekaboo"
-        case .cua: "CUA"
-        }
     }
 }
 

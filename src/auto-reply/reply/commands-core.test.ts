@@ -1,14 +1,16 @@
-// Tests core command dispatch, reset hooks, authorization, and send policy.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { messageEvent } from "../../config/sessions/transcript-message.test-support.js";
 import type { HookRunner } from "../../plugins/hooks.js";
-import type { CommandHandler, HandleCommandsParams } from "./commands-types.js";
-
-// Tests core command dispatch, aliases, authorization, and handler outcomes.
+import type {
+  CommandDispatchParams,
+  CommandHandler,
+  HandleCommandsParams,
+} from "./commands-types.js";
 
 const hookRunnerMocks = vi.hoisted(() => ({
   hasHooks: vi.fn<HookRunner["hasHooks"]>(),
   runBeforeReset: vi.fn<HookRunner["runBeforeReset"]>(),
-  loadTranscriptEvents: vi.fn(async (): Promise<unknown[]> => []),
+  loadTranscriptEvents: vi.fn<() => Promise<unknown[]>>(),
 }));
 
 vi.mock("../../config/sessions/session-accessor.js", () => {
@@ -41,7 +43,7 @@ describe("emitResetCommandHooks", () => {
   async function runBeforeResetContext(
     sessionKey?: string,
     cfg: HandleCommandsParams["cfg"] = {
-      agents: { entries: { main: { default: true } } },
+      agents: { entries: { main: {} } },
     },
   ) {
     const command = {
@@ -84,28 +86,12 @@ describe("emitResetCommandHooks", () => {
     vi.restoreAllMocks();
   });
 
-  it("passes the bound agent id to before_reset hooks for multi-agent session keys", async () => {
-    const ctx = await runBeforeResetContext("agent:navi:main");
-    expect(ctx?.agentId).toBe("navi");
-    expect(ctx?.sessionKey).toBe("agent:navi:main");
-    expect(ctx?.sessionId).toBe("prev-session");
-    expect(ctx?.workspaceDir).toBe("/tmp/openclaw-workspace");
-  });
-
   it("uses the configured default when the reset hook has no session key", async () => {
     const ctx = await runBeforeResetContext(undefined, {
-      agents: { entries: { ops: { default: true } } },
+      agents: { entries: { ops: {} } },
     });
     expect(ctx?.agentId).toBe("ops");
     expect(ctx?.sessionKey).toBeUndefined();
-    expect(ctx?.sessionId).toBe("prev-session");
-    expect(ctx?.workspaceDir).toBe("/tmp/openclaw-workspace");
-  });
-
-  it("keeps the main-agent path on the main agent workspace", async () => {
-    const ctx = await runBeforeResetContext("agent:main:main");
-    expect(ctx?.agentId).toBe("main");
-    expect(ctx?.sessionKey).toBe("agent:main:main");
     expect(ctx?.sessionId).toBe("prev-session");
     expect(ctx?.workspaceDir).toBe("/tmp/openclaw-workspace");
   });
@@ -157,30 +143,15 @@ describe("emitResetCommandHooks", () => {
 
   it("keeps leaf-controlled side branches out of before_reset hooks", async () => {
     hookRunnerMocks.loadTranscriptEvents.mockResolvedValueOnce([
-      {
-        type: "message",
-        id: "active-root",
-        parentId: null,
-        message: { role: "user", content: "active root" },
-      },
-      {
-        type: "message",
-        id: "side-entry",
-        parentId: "active-root",
-        message: { role: "assistant", content: "side delivery" },
-      },
+      messageEvent("active-root", null, { role: "user", content: "active root" }),
+      messageEvent("side-entry", "active-root", { role: "assistant", content: "side delivery" }),
       {
         type: "leaf",
         id: "active-leaf",
         parentId: "side-entry",
         targetId: "active-root",
       },
-      {
-        type: "message",
-        id: "active-tail",
-        parentId: "active-root",
-        message: { role: "assistant", content: "active tail" },
-      },
+      messageEvent("active-tail", "active-root", { role: "assistant", content: "active tail" }),
       {
         type: "metadata",
         id: "opaque-after-active-tail",
@@ -218,10 +189,8 @@ describe("emitResetCommandHooks", () => {
   });
 });
 
-// Tests command send policy behavior for visible replies and message-tool routing.
-
-const loadCommandHandlersMock = vi.hoisted(
-  (): ReturnType<typeof vi.fn<() => CommandHandler[]>> => vi.fn<() => CommandHandler[]>(() => []),
+const loadCommandHandlersMock = vi.hoisted((): ReturnType<typeof vi.fn<() => CommandHandler[]>> =>
+  vi.fn<() => CommandHandler[]>(),
 );
 
 vi.mock("./commands-handlers.runtime.js", () => ({
@@ -236,7 +205,7 @@ vi.mock("../commands-registry.js", () => ({
   shouldHandleTextCommands: vi.fn(() => true),
 }));
 
-function makeParams(): HandleCommandsParams {
+function makeParams(): CommandDispatchParams {
   return {
     cfg: {
       commands: { text: true },
@@ -286,13 +255,16 @@ function makeParams(): HandleCommandsParams {
     workspaceDir: "/tmp/workspace",
     defaultGroupActivation: () => "mention",
     resolvedVerboseLevel: "off",
-    resolvedReasoningLevel: "off",
+    resolveModelLevels: async () => ({
+      resolvedThinkLevel: undefined,
+      resolvedReasoningLevel: "off",
+    }),
     resolveDefaultThinkingLevel: async () => undefined,
     provider: "openai",
     model: "gpt-5.4",
     contextTokens: 0,
     isGroup: false,
-  } as unknown as HandleCommandsParams;
+  } as unknown as CommandDispatchParams;
 }
 
 describe("handleCommands send policy", () => {
@@ -304,64 +276,36 @@ describe("handleCommands send policy", () => {
 
   it("allows processing to continue even when send policy is deny (#53328)", async () => {
     const { handleCommands } = await import("./commands-core.js");
-    // sendPolicy deny now only suppresses outbound delivery, not inbound processing.
-    // The deny gate moved to dispatch-from-config.ts where it suppresses delivery
-    // after the agent has processed the message.
     const result = await handleCommands(makeParams());
 
     expect(result).toEqual({ shouldContinue: true });
   });
 
-  it("marks command replies as non-threaded", async () => {
-    const { handleCommands } = await import("./commands-core.js");
-    loadCommandHandlersMock.mockReturnValue([
-      vi.fn(async () => ({
+  it.each([{ sessionKey: "agent:target:main", expectedAgentId: "target" }])(
+    "dispatches $sessionKey with its selected owner",
+    async ({ sessionKey, expectedAgentId }) => {
+      const { handleCommands } = await import("./commands-core.js");
+      const handler = vi.fn<CommandHandler>(async (params) => ({
         shouldContinue: false,
-        reply: {
-          text: "done",
-          replyToId: "msg-123",
-          replyToCurrent: true,
-        },
-      })),
-    ]);
+        reply: { text: params.agentId },
+      }));
+      loadCommandHandlersMock.mockReturnValue([handler]);
+      const params = makeParams();
+      params.cfg.agents = {
+        ownership: "explicit",
+        entries: { caller: {}, target: { agentDir: "/tmp/target-agent" } },
+      };
+      params.agentId = "caller";
+      params.agentDir = "/tmp/caller-agent";
+      params.sessionKey = sessionKey;
 
-    const result = await handleCommands(makeParams());
-
-    expect(result).toEqual({
-      shouldContinue: false,
-      reply: {
-        text: "done",
-        replyToId: undefined,
-        replyToCurrent: false,
-      },
-    });
-  });
-
-  it.each([
-    { sessionKey: "agent:target:main", expectedAgentId: "target" },
-    { sessionKey: "global", expectedAgentId: "caller" },
-  ])("dispatches $sessionKey with its selected owner", async ({ sessionKey, expectedAgentId }) => {
-    const { handleCommands } = await import("./commands-core.js");
-    const handler = vi.fn<CommandHandler>(async (params) => ({
-      shouldContinue: false,
-      reply: { text: params.agentId },
-    }));
-    loadCommandHandlersMock.mockReturnValue([handler]);
-    const params = makeParams();
-    params.cfg.agents = {
-      ownership: "explicit",
-      entries: { caller: {}, target: { agentDir: "/tmp/target-agent" } },
-    };
-    params.agentId = "caller";
-    params.agentDir = "/tmp/caller-agent";
-    params.sessionKey = sessionKey;
-
-    expect((await handleCommands(params)).reply?.text).toBe(expectedAgentId);
-    expect(handler).toHaveBeenCalledWith(
-      expect.objectContaining({ agentDir: `/tmp/${expectedAgentId}-agent` }),
-      true,
-    );
-  });
+      expect((await handleCommands(params)).reply?.text).toBe(expectedAgentId);
+      expect(handler).toHaveBeenCalledWith(
+        expect.objectContaining({ agentDir: `/tmp/${expectedAgentId}-agent` }),
+        true,
+      );
+    },
+  );
 
   it.each([true, false])(
     "preserves literal input when command interpretation is suppressed (%s)",

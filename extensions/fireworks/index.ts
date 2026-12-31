@@ -1,11 +1,16 @@
+import { calculateCost, streamSimple } from "openclaw/plugin-sdk/llm";
 import type { ProviderResolveDynamicModelContext } from "openclaw/plugin-sdk/plugin-entry";
 import { defineSingleProviderPluginEntry } from "openclaw/plugin-sdk/provider-entry";
 import {
+  applyModelCompatPatch,
   buildProviderReplayFamilyHooks,
-  cloneFirstTemplateModel,
-  DEFAULT_CONTEXT_TOKENS,
-  normalizeModelCompat,
+  normalizeProviderId,
+  resolveFamilyForwardCompatModel,
 } from "openclaw/plugin-sdk/provider-model-shared";
+import {
+  createPayloadPatchStreamWrapper,
+  transformProviderStreamMessages,
+} from "openclaw/plugin-sdk/provider-stream-shared";
 import { isFireworksKimiModelId } from "./model-id.js";
 import { applyFireworksConfig } from "./onboard.js";
 import manifest from "./openclaw.plugin.json" with { type: "json" };
@@ -14,12 +19,20 @@ import {
   FIREWORKS_DEFAULT_CONTEXT_WINDOW,
   FIREWORKS_DEFAULT_MAX_TOKENS,
   FIREWORKS_DEFAULT_MODEL_ID,
+  buildFireworksProvider,
   isFireworksCatalogModelId,
+  isFireworksNativeModel,
+  withFireworksCatalogNames,
 } from "./provider-catalog.js";
-import { wrapFireworksProviderStream } from "./stream.js";
 import { resolveFireworksThinkingProfile } from "./thinking-policy.js";
 
 const PROVIDER_ID = "fireworks";
+const PROVIDER_ALIASES = ["fireworks-ai"];
+
+function isFireworksProviderId(providerId: string): boolean {
+  const normalized = normalizeProviderId(providerId);
+  return normalized === PROVIDER_ID || PROVIDER_ALIASES.includes(normalized);
+}
 
 function isFireworksGlmModelId(modelId: string): boolean {
   const normalized = modelId.trim().toLowerCase();
@@ -27,48 +40,38 @@ function isFireworksGlmModelId(modelId: string): boolean {
   return /^glm[-_.]/.test(lastSegment);
 }
 
-function resolveFireworksDynamicInput(modelId: string): Array<"text" | "image"> {
-  return isFireworksGlmModelId(modelId) ? ["text"] : ["text", "image"];
-}
-
 function resolveFireworksDynamicModel(ctx: ProviderResolveDynamicModelContext) {
   const modelId = ctx.modelId.trim();
-  if (!modelId) {
+  if (!modelId || isFireworksCatalogModelId(modelId)) {
     return undefined;
   }
 
-  if (isFireworksCatalogModelId(modelId)) {
-    return undefined;
-  }
-
-  const isKimiModel = isFireworksKimiModelId(modelId);
-  const input = resolveFireworksDynamicInput(modelId);
-
-  return (
-    cloneFirstTemplateModel({
-      providerId: PROVIDER_ID,
-      modelId,
-      templateIds: [FIREWORKS_DEFAULT_MODEL_ID],
-      ctx,
-      patch: {
-        provider: PROVIDER_ID,
-        reasoning: !isKimiModel,
-        input,
+  return resolveFamilyForwardCompatModel({
+    providerId: PROVIDER_ID,
+    modelId,
+    ctx,
+    cases: [
+      {
+        match: () => true,
+        templateIds: [FIREWORKS_DEFAULT_MODEL_ID],
+        patch: ({ template }) =>
+          template
+            ? undefined
+            : {
+                api: "openai-completions",
+                baseUrl: FIREWORKS_BASE_URL,
+                contextWindow: FIREWORKS_DEFAULT_CONTEXT_WINDOW,
+                maxTokens: FIREWORKS_DEFAULT_MAX_TOKENS,
+              },
       },
-    }) ??
-    normalizeModelCompat({
-      id: modelId,
-      name: modelId,
+    ],
+    patch: {
       provider: PROVIDER_ID,
-      api: "openai-completions",
-      baseUrl: FIREWORKS_BASE_URL,
-      reasoning: !isKimiModel,
-      input,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: FIREWORKS_DEFAULT_CONTEXT_WINDOW,
-      maxTokens: FIREWORKS_DEFAULT_MAX_TOKENS || DEFAULT_CONTEXT_TOKENS,
-    })
-  );
+      reasoning: !isFireworksKimiModelId(modelId),
+      input: isFireworksGlmModelId(modelId) ? ["text"] : ["text", "image"],
+    },
+    synthesize: true,
+  });
 }
 
 export default defineSingleProviderPluginEntry({
@@ -78,17 +81,99 @@ export default defineSingleProviderPluginEntry({
   manifest,
   provider: {
     label: "Fireworks",
-    aliases: ["fireworks-ai"],
+    aliases: PROVIDER_ALIASES,
     docsPath: "/providers/fireworks",
     manifestAuth: { applyConfig: applyFireworksConfig },
     catalog: {
-      allowExplicitBaseUrl: true,
-      liveModelDiscovery: true,
+      run: async (ctx) => {
+        const { buildOpenAICompatibleProviderCatalog } =
+          await import("openclaw/plugin-sdk/provider-catalog-live-runtime");
+        const result = await buildOpenAICompatibleProviderCatalog({
+          ctx,
+          providerId: PROVIDER_ID,
+          providerAliases: PROVIDER_ALIASES,
+          buildProvider: buildFireworksProvider,
+          manifestModelDefaults: ctx.manifestModelDefaults,
+          discoveryMode: "strict",
+          allowExplicitBaseUrl: true,
+        });
+        return result && "provider" in result
+          ? { ...result, provider: withFireworksCatalogNames(result.provider) }
+          : result;
+      },
+      staticRun: async (ctx) => ({ provider: buildFireworksProvider(ctx.manifestModelDefaults) }),
     },
     ...buildProviderReplayFamilyHooks({ family: "openai-compatible" }),
-    wrapStreamFn: wrapFireworksProviderStream,
+    normalizeResolvedModel: ({ model }) =>
+      isFireworksNativeModel(model)
+        ? applyModelCompatPatch(model, {
+            supportsPromptCacheKey: model.compat?.supportsPromptCacheKey ?? true,
+            supportsLongCacheRetention: model.compat?.supportsLongCacheRetention ?? false,
+          })
+        : model,
+    wrapStreamFn(ctx) {
+      if (
+        !isFireworksProviderId(ctx.provider) ||
+        (ctx.sourceApi ?? ctx.model?.api) !== "openai-completions"
+      ) {
+        return undefined;
+      }
+      const isKimi = isFireworksKimiModelId(ctx.modelId);
+      const isNative = isFireworksNativeModel(ctx.model, ctx.sourceApi);
+      if (!isKimi && !isNative) {
+        return undefined;
+      }
+      const underlying = isKimi
+        ? createPayloadPatchStreamWrapper(ctx.streamFn, ({ payload }) => {
+            payload.thinking = { type: "disabled" };
+            delete payload.reasoning;
+            delete payload.reasoning_effort;
+            delete payload.reasoningEffort;
+          })
+        : (ctx.streamFn ?? streamSimple);
+      if (!isNative) {
+        return underlying;
+      }
+      return async (model, context, options) => {
+        let cache: { prompt: number; read: number } | undefined;
+        const stream = await underlying(model, context, {
+          ...options,
+          onResponse(response, responseModel) {
+            const prompt = Number(
+              response.headers["fireworks-prompt-tokens"]?.trim() || Number.NaN,
+            );
+            const read = Number(
+              response.headers["fireworks-cached-prompt-tokens"]?.trim() || Number.NaN,
+            );
+            cache =
+              Number.isSafeInteger(prompt) &&
+              Number.isSafeInteger(read) &&
+              read >= 0 &&
+              read <= prompt
+                ? { prompt, read }
+                : undefined;
+            return options?.onResponse?.(response, responseModel);
+          },
+        });
+        return transformProviderStreamMessages(stream, (message) => {
+          const usage = message.usage;
+          if (
+            !cache ||
+            usage.cacheTelemetry?.state !== "unavailable" ||
+            usage.input + usage.cacheRead + usage.cacheWrite !== cache.prompt ||
+            cache.read > usage.input
+          ) {
+            return;
+          }
+          usage.input -= cache.read;
+          usage.cacheRead = cache.read;
+          usage.cacheTelemetry = { state: "available" };
+          calculateCost(model, usage);
+        });
+      };
+    },
     resolveThinkingProfile: ({ modelId }) => resolveFireworksThinkingProfile(modelId),
-    resolveDynamicModel: (ctx) => resolveFireworksDynamicModel(ctx),
+    resolveDynamicModel: resolveFireworksDynamicModel,
     isModernModelRef: () => true,
   },
 });

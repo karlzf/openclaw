@@ -77,7 +77,8 @@ Run a persistent OpenClaw Gateway on Oracle Cloud's **Always Free** ARM tier (up
     source ~/.bashrc
     ```
 
-    When prompted "How do you want to hatch your bot?", select **Do this later**.
+    When the installer offers to hatch an agent, defer it — the gateway steps
+    below configure the host first.
 
   </Step>
 
@@ -95,7 +96,9 @@ Run a persistent OpenClaw Gateway on Oracle Cloud's **Always Free** ARM tier (up
     systemctl --user restart openclaw-gateway.service
     ```
 
-    `gateway.trustedProxies=["127.0.0.1"]` here is only for the local Tailscale Serve proxy's forwarded-IP/local-client handling. It is **not** `gateway.auth.mode: "trusted-proxy"`. Diff viewer routes keep fail-closed behavior in this setup: raw `127.0.0.1` viewer requests without forwarded proxy headers return `Diff not found`. Use `mode=file` / `mode=both` for attachments, or intentionally enable remote viewers and set `plugins.entries.diffs.config.viewerBaseUrl` (or pass a proxy `baseUrl`) if you need shareable viewer links.
+    `gateway.trustedProxies` here only covers the local Tailscale Serve proxy. It is **not** `gateway.auth.mode: "trusted-proxy"`.
+
+    In this setup, [diff viewer](/tools/diffs) links opened directly on `127.0.0.1` return `Diff not found`. Use `mode=file` or `mode=both` for attachments. For shareable links, enable remote viewers and set `plugins.entries.diffs.config.viewerBaseUrl`.
 
   </Step>
 
@@ -132,7 +135,7 @@ Run a persistent OpenClaw Gateway on Oracle Cloud's **Always Free** ARM tier (up
 
 ## Verify the security posture
 
-With the VCN locked down (only UDP 41641 open) and the Gateway bound to loopback, public traffic is blocked at the network edge and admin access is tailnet-only. That removes the need for several traditional VPS hardening steps:
+The VCN blocks public traffic and admin access is tailnet-only, so you can skip several common VPS hardening steps:
 
 | Traditional step   | Needed?     | Why                                                                       |
 | ------------------ | ----------- | ------------------------------------------------------------------------- |
@@ -165,13 +168,7 @@ sudo systemctl disable --now ssh
 
 ## ARM notes
 
-The Always Free tier is ARM (`aarch64`). Most OpenClaw features work fine; a small number of native binaries need ARM builds:
-
-- Node.js, Telegram, WhatsApp (Baileys): pure JavaScript, no issues.
-- Most npm packages with native code: pre-built `linux-arm64` artifacts available.
-- Optional CLI helpers (e.g. Go/Rust binaries shipped by skills): check for an `aarch64` / `linux-arm64` release before installing.
-
-Verify the architecture with `uname -m` (should print `aarch64`). For binaries without an ARM build, install from source or skip them.
+The Always Free tier is ARM (`aarch64`; check with `uname -m`). Most OpenClaw features and npm packages work. Optional CLI tools shipped by skills may lack an ARM build: look for an `aarch64` or `linux-arm64` release, build from source, or skip them.
 
 ## Persistence and backups
 
@@ -180,16 +177,16 @@ OpenClaw state lives under:
 - `~/.openclaw/` -- `openclaw.json`, shared and per-agent SQLite auth stores, channel/provider state, and session data.
 - `~/.openclaw/workspace/` -- the agent workspace (SOUL.md, memory, artifacts).
 
-These survive reboots. To take a portable snapshot:
+These survive reboots. To create a backup archive:
 
 ```bash
 openclaw backup create
 openclaw backup restore <archive.tar.gz> --target <fresh-directory>
 ```
 
-Restore verifies and extracts into a fresh staging directory; activation is a
-separate offline step. See [Restore a full archive](/install/backups#restore-a-full-archive)
-for the rollback warnings and activation sequence.
+Restore extracts into a fresh staging directory and does not activate it. Follow
+[Restore a full archive](/install/backups#restore-a-full-archive) for the remaining
+steps, rollback warnings, and symbolic-link checks.
 
 ## Fallback: SSH tunnel
 
@@ -208,8 +205,6 @@ Then open `http://localhost:18789`.
 **Tailscale will not connect** -- Run `sudo tailscale up --ssh --hostname=openclaw --reset` to re-authenticate.
 
 **Gateway will not start** -- Run `openclaw doctor --non-interactive` and check logs with `journalctl --user -u openclaw-gateway.service -n 50`.
-
-**ARM binary issues** -- Most npm packages work on ARM64. For native binaries, look for `linux-arm64` or `aarch64` releases. Verify architecture with `uname -m`.
 
 ## Next steps
 

@@ -4,11 +4,29 @@ import {
   createInboundDebouncer,
   resolveInboundDebounceMs,
 } from "openclaw/plugin-sdk/channel-inbound-debounce";
-import { expectDefined } from "openclaw/plugin-sdk/expect-runtime";
-import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import type { ChannelReplayClaimHandle } from "openclaw/plugin-sdk/persistent-dedupe";
+import { createRuntimeConfigReader } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { danger, logVerbose } from "openclaw/plugin-sdk/runtime-env";
-import type { TelegramMessagePipeline } from "./bot-handlers.message-pipeline.js";
-import type { RegisterTelegramHandlerParams } from "./bot-handlers.types.js";
+import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { buildTelegramInboundDebounceKey } from "./bot-handlers.debounce-key.js";
+import {
+  buildSyntheticContext,
+  buildSyntheticTextMessage,
+  formatTelegramAmbientTranscriptBody,
+  latestPromptContextAmbientWatermark,
+  latestPromptContextMinTimestampMs,
+  promptContextBoundaryOptions,
+} from "./bot-handlers.message-context.js";
+import type {
+  TelegramMediaRuntime,
+  TelegramMessagePipeline,
+  TelegramBufferedCommandContext,
+} from "./bot-handlers.message-pipeline.js";
+import type {
+  RegisterTelegramHandlerParams,
+  TelegramPendingInboundTarget,
+} from "./bot-handlers.types.js";
 import type { TelegramMediaRef } from "./bot-message-context.js";
 import type {
   TelegramAmbientTranscriptWatermark,
@@ -17,19 +35,29 @@ import type {
 import type { TelegramSpooledReplayDeferredParticipant } from "./bot-processing-outcome.js";
 import {
   buildTelegramThreadParams,
+  buildTelegramGroupPeerId,
   getTelegramTextParts,
+  isCaptionlessTelegramAudio,
   joinTelegramTextParts,
+  resolveTelegramPrimaryMedia,
   type TelegramThreadSpec,
 } from "./bot/helpers.js";
 import type { TelegramContext } from "./bot/types.js";
-import type { TelegramMessageDispatchReplayClaim } from "./message-dispatch-dedupe.js";
 
 type TelegramDebounceLane = "default" | "forward";
 
+const FORWARD_BURST_QUIET_MS = 1_000;
+
+export type TelegramInboundMediaHydration =
+  | { kind: "ready"; allMedia: TelegramMediaRef[] }
+  | { kind: "retry"; error: unknown };
+
 export type TelegramDebounceEntry = {
+  commandContext: TelegramBufferedCommandContext;
   ctx: TelegramContext;
   msg: Message;
   allMedia: TelegramMediaRef[];
+  hydrateMedia?: (mediaRuntime: TelegramMediaRuntime) => Promise<TelegramInboundMediaHydration>;
   storeAllowFrom: string[];
   receivedAtMs: number;
   debounceKey: string | null;
@@ -38,217 +66,271 @@ export type TelegramDebounceEntry = {
   threadSpec: TelegramThreadSpec;
   promptContextMinTimestampMs?: number;
   promptContextAmbientWatermark?: TelegramAmbientTranscriptWatermark;
-  dispatchDedupeClaims: TelegramMessageDispatchReplayClaim[];
+  dispatchDedupeClaims: ChannelReplayClaimHandle[];
   spooledReplayParticipant?: TelegramSpooledReplayDeferredParticipant;
   channelIngressResolvers: readonly TelegramChannelIngressResolver[];
+  cancelledQueuedCount?: number;
 };
 
-type TextFragmentEntry = {
-  key: string;
-  storeAllowFrom: string[];
-  messages: Array<{ msg: Message; ctx: TelegramContext; receivedAtMs: number }>;
-  threadSpec: TelegramThreadSpec;
-  promptContextMinTimestampMs?: number;
-  promptContextAmbientWatermark?: TelegramAmbientTranscriptWatermark;
-  dispatchDedupeClaims: TelegramMessageDispatchReplayClaim[];
-  spooledReplayParticipants: TelegramSpooledReplayDeferredParticipant[];
-  channelIngressResolvers: TelegramChannelIngressResolver[];
-  timer: ReturnType<typeof setTimeout>;
-};
-
-type TelegramTextFragmentInput = {
-  ctx: TelegramContext;
-  msg: Message;
-  chatId: number;
-  threadSpec: TelegramThreadSpec;
-  storeAllowFrom: string[];
-  isAbortControlMessage: boolean;
-  isAuthorizedAbortControlMessage: () => Promise<boolean>;
-  promptContextMinTimestampMs?: number;
-  promptContextAmbientWatermark?: TelegramAmbientTranscriptWatermark;
-  dispatchDedupeClaims: TelegramMessageDispatchReplayClaim[];
-  channelIngressResolver: TelegramChannelIngressResolver;
-};
-
-interface TelegramInboundBuffers {
-  inboundDebouncer: {
-    enqueue: (entry: TelegramDebounceEntry) => Promise<void>;
-    flushKey: (key: string) => Promise<void>;
-    cancelKey: (key: string) => boolean;
-    drain: () => Promise<void>;
-  };
-  resolveTelegramDebounceEntryMs: (entry: TelegramDebounceEntry) => number;
-  shouldDebounceTelegramEntry: (entry: TelegramDebounceEntry) => boolean;
-  resolveTelegramDebounceLane: (msg: Message) => TelegramDebounceLane;
-  handleTextFragment: (params: TelegramTextFragmentInput) => Promise<boolean>;
-}
+const spooledReplayParticipants = (entries: readonly TelegramDebounceEntry[]) =>
+  entries.flatMap((entry) =>
+    entry.spooledReplayParticipant ? [entry.spooledReplayParticipant] : [],
+  );
 
 export function createTelegramInboundBuffers({
-  params: { cfg, bot, runtime, opts },
+  params: { cfg, accountId, bot, runtime, opts },
   message,
 }: {
-  params: Pick<RegisterTelegramHandlerParams, "cfg" | "bot" | "runtime" | "opts">;
+  params: Pick<RegisterTelegramHandlerParams, "cfg" | "accountId" | "bot" | "runtime" | "opts">;
   message: TelegramMessagePipeline;
-}): TelegramInboundBuffers {
+}) {
   const {
-    promptContextBoundaryOptions,
-    latestPromptContextMinTimestampMs,
-    latestPromptContextAmbientWatermark,
     mergeDispatchDedupeClaims,
     releaseDispatchDedupeClaims,
-    buildFailedProcessingResult,
     settleSpooledReplayParticipants,
-    createSpooledReplayParticipantForBufferedWork,
-    spooledReplayOptions,
-    buildSyntheticTextMessage,
-    buildSyntheticContext,
-    formatTelegramAmbientTranscriptBody,
     processMessageWithReplyChain,
+    refreshBufferedMessages,
+    resolveMediaRuntime,
   } = message;
-  const debounceMs = resolveInboundDebounceMs({ cfg, channel: "telegram" });
-  const FORWARD_BURST_DEBOUNCE_MS = 80;
-  const resolveTelegramDebounceEntryMs = (entry: TelegramDebounceEntry): number =>
-    entry.debounceLane === "forward" ? FORWARD_BURST_DEBOUNCE_MS : debounceMs;
+  const readConfig = createRuntimeConfigReader(cfg);
+  const resolveDebounceMs = () => {
+    const current = readConfig();
+    const inbound = current.messages?.inbound;
+    return inbound?.byChannel?.telegram === undefined && inbound?.debounceMs === undefined
+      ? 300
+      : resolveInboundDebounceMs({ cfg: current, channel: "telegram" });
+  };
+  const fragmentGapMs =
+    typeof opts.testTimings?.textFragmentGapMs === "number" &&
+    Number.isFinite(opts.testTimings.textFragmentGapMs)
+      ? Math.max(10, Math.floor(opts.testTimings.textFragmentGapMs))
+      : 1500;
+  const isNearLimit = (entry: TelegramDebounceEntry) => (entry.msg.text?.length ?? 0) >= 4000;
+  const resolveTelegramDebounceEntryMs = (
+    entry: TelegramDebounceEntry,
+    pending?: readonly TelegramDebounceEntry[],
+  ): number => {
+    if (entry.debounceLane === "forward") {
+      return FORWARD_BURST_QUIET_MS;
+    }
+    const debounceMs = resolveDebounceMs();
+    return isNearLimit(entry) || (debounceMs === 0 && pending?.some(isNearLimit))
+      ? Math.max(debounceMs, fragmentGapMs)
+      : debounceMs;
+  };
   const shouldDebounceTelegramEntry = (entry: TelegramDebounceEntry): boolean => {
+    const textParts = getTelegramTextParts(entry.msg);
+    if (entry.debounceLane === "forward") {
+      // Forwarded text is content, so a forwarded command stays in its burst.
+      return Boolean(textParts.text.trim()) || resolveTelegramPrimaryMedia(entry.msg) !== undefined;
+    }
+    if (textParts.entities.some((entity) => entity.type === "bot_command" && entity.offset === 0)) {
+      return false;
+    }
     const hasDebounceableText = shouldDebounceTextInbound({
-      text: getTelegramTextParts(entry.msg).text,
-      cfg,
+      text: textParts.text,
+      cfg: readConfig(),
       commandOptions: { botUsername: entry.botUsername },
     });
-    if (entry.debounceLane === "forward") {
-      return hasDebounceableText || entry.allMedia.length > 0;
+    return typeof entry.msg.text === "string" && hasDebounceableText && entry.allMedia.length === 0;
+  };
+  const resolveTelegramDebounceLane = (msg: Message): TelegramDebounceLane =>
+    msg.forward_origin ? "forward" : "default";
+  const hydrateBufferedMedia = async (
+    entries: readonly TelegramDebounceEntry[],
+    participants: readonly TelegramSpooledReplayDeferredParticipant[],
+  ): Promise<TelegramDebounceEntry[]> => {
+    using mediaRuntime = resolveMediaRuntime(
+      ...participants.map((participant) => participant.abortSignal),
+    );
+    const hydrated: TelegramDebounceEntry[] = [];
+    for (const entry of entries) {
+      const media = await entry.hydrateMedia?.(mediaRuntime);
+      if (media?.kind === "retry") {
+        throw media.error;
+      }
+      hydrated.push(media ? { ...entry, allMedia: media.allMedia } : entry);
     }
-    return hasDebounceableText && entry.allMedia.length === 0;
+    return hydrated;
   };
-  const resolveTelegramDebounceLane = (msg: Message): TelegramDebounceLane => {
-    const forwardMeta = msg as {
-      forward_origin?: unknown;
-      forward_from?: unknown;
-      forward_from_chat?: unknown;
-      forward_sender_name?: unknown;
-      forward_date?: unknown;
-    };
-    return (forwardMeta.forward_origin ??
-      forwardMeta.forward_from ??
-      forwardMeta.forward_from_chat ??
-      forwardMeta.forward_sender_name ??
-      forwardMeta.forward_date)
-      ? "forward"
-      : "default";
-  };
+  const updateIdOf = (entry: TelegramDebounceEntry) => entry.ctx.update?.update_id ?? 0;
+  let cancelledCount = 0;
+  const handovers = new Map<string, Promise<void>>();
   const inboundDebouncer = createInboundDebouncer<TelegramDebounceEntry>({
-    debounceMs,
+    debounceMs: resolveDebounceMs(),
+    maxWaitMs: (entry) => (entry.debounceLane === "forward" ? undefined : fragmentGapMs * 5),
     serializeImmediate: true,
     resolveDebounceMs: resolveTelegramDebounceEntryMs,
     buildKey: (entry) => entry.debounceKey,
     shouldDebounce: shouldDebounceTelegramEntry,
-    onFlush: (entries) => {
-      const completion = (async () => {
-        const participants = entries
-          .map((entry) => entry.spooledReplayParticipant)
-          .filter(
-            (participant): participant is TelegramSpooledReplayDeferredParticipant =>
-              participant !== undefined,
-          );
-        const last = entries.at(-1);
-        if (!last) {
-          return;
-        }
-        try {
-          if (entries.length === 1) {
+    shouldHoldFlush: async (entries) => {
+      const first = entries[0];
+      if (!first || entries.at(-1)?.debounceLane !== "forward") {
+        return false;
+      }
+      const participant = entries.findLast(
+        (entry) => entry.spooledReplayParticipant,
+      )?.spooledReplayParticipant;
+      const updates = (await participant?.readLaneBacklogUpdates()) ?? [];
+      return updates.some((update) => {
+        const msg = isRecord(update) ? (update.message ?? update.channel_post) : undefined;
+        return (
+          isRecord(msg) &&
+          msg.forward_origin != null &&
+          isRecord(msg.chat) &&
+          msg.chat.id === first.msg.chat.id &&
+          isRecord(msg.from) &&
+          msg.from.id === first.msg.from?.id
+        );
+      });
+    },
+    canAppend: (entry, pending) => {
+      const forwarded = entry.debounceLane === "forward";
+      if (pending[0]?.debounceLane === "forward") {
+        return forwarded;
+      }
+      if (
+        forwarded
+          ? (entry.msg.chat.type !== "private" && isCaptionlessTelegramAudio(entry.msg)) ||
+            pending.some((item) => item.debounceLane === "default" && isNearLimit(item))
+          : pending.at(-1)?.debounceLane === "forward"
+      ) {
+        return false;
+      }
+      return (
+        pending.length < 12 &&
+        pending.reduce((total, item) => total + getTelegramTextParts(item.msg).text.length, 0) +
+          getTelegramTextParts(entry.msg).text.length <=
+          50_000
+      );
+    },
+    onFlush: (bufferedEntries, createFlush) =>
+      createFlush({
+        dispatch: async (lifecycle) => {
+          const participants = spooledReplayParticipants(bufferedEntries);
+          const key = bufferedEntries[0]?.debounceKey;
+          const handover = createDeferred<void>();
+          if (key) {
+            handovers.set(key, handover.promise);
+          }
+          try {
+            const assembleText = (messages: readonly Message[]) =>
+              joinTelegramTextParts(
+                messages,
+                bufferedEntries.at(-1)?.debounceLane === "forward"
+                  ? "\n"
+                  : (previous) => {
+                      const previousEntry = bufferedEntries.find(
+                        (entry) => entry.msg.message_id === previous.message_id,
+                      );
+                      return previousEntry && isNearLimit(previousEntry) ? "" : "\n";
+                    },
+              );
+            const refreshed = await refreshBufferedMessages(
+              bufferedEntries,
+              bufferedEntries[0]?.commandContext,
+              assembleText,
+            );
+            const entries = await hydrateBufferedMedia(refreshed, participants);
+            const first = entries[0];
+            const last = entries.at(-1);
+            if (!first || !last) {
+              return;
+            }
+            const batched = entries.length > 1;
+            const original = batched ? undefined : first.ctx.update?.message;
+            const messages = entries.map((entry) => entry.msg);
+            const textParts = batched ? assembleText(messages) : undefined;
+            const allMedia = batched ? entries.flatMap((entry) => entry.allMedia) : first.allMedia;
+            const dispatchDedupeClaims = batched
+              ? mergeDispatchDedupeClaims(...entries.map((entry) => entry.dispatchDedupeClaims))
+              : first.dispatchDedupeClaims;
+            if (textParts && !textParts.text.trim() && allMedia.length === 0) {
+              releaseDispatchDedupeClaims(dispatchDedupeClaims);
+              settleSpooledReplayParticipants(participants, { kind: "skipped" });
+              return;
+            }
+            const msg = textParts
+              ? {
+                  ...buildSyntheticTextMessage({
+                    base: first.msg,
+                    text: textParts.text,
+                    entities: textParts.entities,
+                    date: last.msg.date ?? first.msg.date,
+                  }),
+                  forward_origin: undefined,
+                }
+              : first.msg;
             const result = await processMessageWithReplyChain({
-              ctx: last.ctx,
-              msg: last.msg,
-              allMedia: last.allMedia,
-              storeAllowFrom: last.storeAllowFrom,
+              ctx: batched ? buildSyntheticContext(first.ctx, msg) : first.ctx,
+              msg,
+              allMedia,
+              storeAllowFrom: first.storeAllowFrom,
               options: {
-                receivedAtMs: last.receivedAtMs,
-                ingressBuffer: "inbound-debounce",
-                threadSpec: last.threadSpec,
+                directUserMessage:
+                  Boolean(original?.text) &&
+                  original?.from?.is_bot === false &&
+                  original.from.id > 0 &&
+                  !original.sender_chat &&
+                  !original.forward_origin &&
+                  !original.via_bot &&
+                  !original.sender_business_bot &&
+                  !original.is_from_offline &&
+                  !original.guest_query_id,
+                ...(batched
+                  ? {
+                      ...(last.msg.message_id
+                        ? { messageIdOverride: String(last.msg.message_id) }
+                        : {}),
+                      ambientTranscriptBody: formatTelegramAmbientTranscriptBody(messages),
+                      bufferedMessages: messages,
+                      preparedCommandSource: textParts?.commandSource,
+                    }
+                  : {}),
+                receivedAtMs: first.receivedAtMs,
+                ingressBuffer:
+                  batched && last.debounceLane !== "forward" ? "text-batch" : "inbound-debounce",
+                threadSpec: first.threadSpec,
                 ...promptContextBoundaryOptions(
-                  last.promptContextMinTimestampMs,
-                  last.promptContextAmbientWatermark,
+                  latestPromptContextMinTimestampMs(
+                    ...entries.map((entry) => entry.promptContextMinTimestampMs),
+                  ),
+                  latestPromptContextAmbientWatermark(
+                    ...entries.map((entry) => entry.promptContextAmbientWatermark),
+                  ),
                 ),
-                ...spooledReplayOptions(participants),
-                channelIngressResolvers: last.channelIngressResolvers,
+                ...(participants.length > 0 ? { spooledReplay: true } : {}),
+                channelIngressResolvers: entries.flatMap((entry) => entry.channelIngressResolvers),
+                ...(!batched && first.cancelledQueuedCount
+                  ? { cancelledQueuedCount: first.cancelledQueuedCount }
+                  : {}),
               },
-              dispatchDedupeClaims: last.dispatchDedupeClaims,
+              dispatchDedupeClaims,
               spooledReplayParticipants: participants,
+              onTurnDeferred: () => {
+                lifecycle.onDeferred();
+                handover.resolve();
+              },
             });
             settleSpooledReplayParticipants(participants, result);
-            return;
+          } catch (error) {
+            settleSpooledReplayParticipants(participants, { kind: "failed-retryable", error });
+            throw error;
+          } finally {
+            handover.resolve();
+            if (key && handovers.get(key) === handover.promise) {
+              handovers.delete(key);
+            }
           }
-          const combinedTextParts = joinTelegramTextParts(
-            entries.map((entry) => entry.msg),
-            "\n",
-          );
-          const combinedText = combinedTextParts.text;
-          const combinedMedia = entries.flatMap((entry) => entry.allMedia);
-          if (!combinedText.trim() && combinedMedia.length === 0) {
-            releaseDispatchDedupeClaims(
-              mergeDispatchDedupeClaims(...entries.map((entry) => entry.dispatchDedupeClaims)),
-            );
-            settleSpooledReplayParticipants(participants, { kind: "skipped" });
-            return;
-          }
-          const first = expectDefined(entries.at(0), "multi-entry Telegram debounce batch");
-          const syntheticMessage = {
-            ...buildSyntheticTextMessage({
-              base: first.msg,
-              text: combinedText,
-              entities: combinedTextParts.entities,
-              date: last.msg.date ?? first.msg.date,
-            }),
-            forward_origin: undefined,
-          };
-          const result = await processMessageWithReplyChain({
-            ctx: buildSyntheticContext(first.ctx, syntheticMessage),
-            msg: syntheticMessage,
-            allMedia: combinedMedia,
-            storeAllowFrom: first.storeAllowFrom,
-            options: {
-              ...(last.msg.message_id ? { messageIdOverride: String(last.msg.message_id) } : {}),
-              ambientTranscriptBody: formatTelegramAmbientTranscriptBody(
-                entries.map((entry) => entry.msg),
-              ),
-              receivedAtMs: first.receivedAtMs,
-              ingressBuffer: "inbound-debounce",
-              threadSpec: first.threadSpec,
-              bufferedMessages: entries.map((entry) => entry.msg),
-              ...promptContextBoundaryOptions(
-                latestPromptContextMinTimestampMs(
-                  ...entries.map((entry) => entry.promptContextMinTimestampMs),
-                ),
-                latestPromptContextAmbientWatermark(
-                  ...entries.map((entry) => entry.promptContextAmbientWatermark),
-                ),
-              ),
-              ...spooledReplayOptions(participants),
-              channelIngressResolvers: entries.flatMap((entry) => entry.channelIngressResolvers),
-            },
-            dispatchDedupeClaims: mergeDispatchDedupeClaims(
-              ...entries.map((entry) => entry.dispatchDedupeClaims),
-            ),
-            spooledReplayParticipants: participants,
-          });
-          settleSpooledReplayParticipants(participants, result);
-        } catch (error) {
-          settleSpooledReplayParticipants(participants, buildFailedProcessingResult(error));
-          throw error;
-        }
-      })();
-      // Spooled Telegram processing already returns at durable turn adoption;
-      // its participant owns the remaining agent-turn lifecycle.
-      return { admission: completion, completion };
-    },
+        },
+      }),
     onError: (error, items) => {
-      const participants = items
-        .map((item) => item.spooledReplayParticipant)
-        .filter(
-          (participant): participant is TelegramSpooledReplayDeferredParticipant =>
-            participant !== undefined,
-        );
-      settleSpooledReplayParticipants(participants, buildFailedProcessingResult(error));
+      releaseDispatchDedupeClaims(
+        mergeDispatchDedupeClaims(...items.map((item) => item.dispatchDedupeClaims)),
+        error,
+      );
+      const participants = spooledReplayParticipants(items);
+      settleSpooledReplayParticipants(participants, { kind: "failed-retryable", error });
       runtime.error?.(danger(`telegram debounce flush failed: ${String(error)}`));
       if (participants.length > 0) {
         return;
@@ -268,189 +350,55 @@ export function createTelegramInboundBuffers({
       }
     },
     onCancel: (items) => {
+      cancelledCount += items.length;
       releaseDispatchDedupeClaims(
         mergeDispatchDedupeClaims(...items.map((item) => item.dispatchDedupeClaims)),
       );
-      settleSpooledReplayParticipants(
-        items
-          .map((item) => item.spooledReplayParticipant)
-          .filter(
-            (participant): participant is TelegramSpooledReplayDeferredParticipant =>
-              participant !== undefined,
-          ),
-        { kind: "skipped" },
-      );
+      settleSpooledReplayParticipants(spooledReplayParticipants(items), { kind: "skipped" });
     },
   });
 
-  const maxGapMs =
-    typeof opts.testTimings?.textFragmentGapMs === "number" &&
-    Number.isFinite(opts.testTimings.textFragmentGapMs)
-      ? Math.max(10, Math.floor(opts.testTimings.textFragmentGapMs))
-      : 1500;
-  const textBuffer = new Map<string, TextFragmentEntry>();
-  const textQueue = new KeyedAsyncQueue();
-
-  const flushTextFragments = async (entry: TextFragmentEntry) => {
-    try {
-      entry.messages.sort((a, b) => a.msg.message_id - b.msg.message_id);
-      const bufferedMessages = entry.messages.map((bufferedMessage) => bufferedMessage.msg);
-      const first = entry.messages[0];
-      const last = entry.messages.at(-1);
-      if (!first || !last) {
-        releaseDispatchDedupeClaims(entry.dispatchDedupeClaims);
-        settleSpooledReplayParticipants(entry.spooledReplayParticipants, { kind: "skipped" });
-        return;
-      }
-      const combinedTextParts = joinTelegramTextParts(bufferedMessages, "");
-      const combinedText = combinedTextParts.text;
-      if (!combinedText.trim()) {
-        releaseDispatchDedupeClaims(entry.dispatchDedupeClaims);
-        settleSpooledReplayParticipants(entry.spooledReplayParticipants, { kind: "skipped" });
-        return;
-      }
-      const syntheticMessage = buildSyntheticTextMessage({
-        base: first.msg,
-        text: combinedText,
-        entities: combinedTextParts.entities,
-        date: last.msg.date ?? first.msg.date,
-      });
-      const result = await processMessageWithReplyChain({
-        ctx: buildSyntheticContext(first.ctx, syntheticMessage),
-        msg: syntheticMessage,
-        allMedia: [],
-        storeAllowFrom: entry.storeAllowFrom,
-        options: {
-          messageIdOverride: String(last.msg.message_id),
-          ambientTranscriptBody: formatTelegramAmbientTranscriptBody(bufferedMessages),
-          receivedAtMs: first.receivedAtMs,
-          ingressBuffer: "text-fragment",
-          threadSpec: entry.threadSpec,
-          bufferedMessages,
-          ...promptContextBoundaryOptions(
-            entry.promptContextMinTimestampMs,
-            entry.promptContextAmbientWatermark,
-          ),
-          ...spooledReplayOptions(entry.spooledReplayParticipants),
-          channelIngressResolvers: entry.channelIngressResolvers,
-        },
-        dispatchDedupeClaims: entry.dispatchDedupeClaims,
-        spooledReplayParticipants: entry.spooledReplayParticipants,
-      });
-      settleSpooledReplayParticipants(entry.spooledReplayParticipants, result);
-    } catch (error) {
-      releaseDispatchDedupeClaims(entry.dispatchDedupeClaims, error);
-      settleSpooledReplayParticipants(
-        entry.spooledReplayParticipants,
-        buildFailedProcessingResult(error),
-      );
-      runtime.error?.(danger(`text fragment handler failed: ${String(error)}`));
+  const cancelPending = ({
+    chatId,
+    threadSpec,
+    senderId,
+    stopUpdateId,
+  }: TelegramPendingInboundTarget) => {
+    if (!senderId) {
+      return 0;
     }
-  };
-  const queueTextFlush = async (entry: TextFragmentEntry) => {
-    await textQueue.enqueue(entry.key, async () => {
-      await flushTextFragments(entry).catch(() => undefined);
-    });
-  };
-  const runTextFlush = async (entry: TextFragmentEntry) => {
-    textBuffer.delete(entry.key);
-    await queueTextFlush(entry);
-  };
-  const scheduleTextFlush = (entry: TextFragmentEntry) => {
-    clearTimeout(entry.timer);
-    entry.timer = setTimeout(() => void runTextFlush(entry), maxGapMs);
-  };
-  const handleTextFragment = async (params: TelegramTextFragmentInput): Promise<boolean> => {
-    const text = typeof params.msg.text === "string" ? params.msg.text : undefined;
-    const isCommand = getTelegramTextParts(params.msg).entities.some(
-      (entity) => entity.type === "bot_command" && entity.offset === 0,
-    );
-    const senderId = params.msg.from?.id != null ? String(params.msg.from.id) : "unknown";
-    const key = `text:${params.chatId}:${params.threadSpec.scope}:${params.threadSpec.id ?? "main"}:${senderId}`;
-    if (text && !isCommand && !params.isAbortControlMessage) {
-      const nowMs = Date.now();
-      const existing = textBuffer.get(key);
-      if (existing) {
-        const last = existing.messages.at(-1);
-        const idGap = last ? params.msg.message_id - last.msg.message_id : Infinity;
-        const timeGapMs = nowMs - (last?.receivedAtMs ?? nowMs);
-        const canAppend = idGap > 0 && idGap <= 1 && timeGapMs >= 0 && timeGapMs <= maxGapMs;
-        const nextTotalChars =
-          existing.messages.reduce(
-            (sum, bufferedMessage) => sum + (bufferedMessage.msg.text?.length ?? 0),
-            0,
-          ) + text.length;
-        if (canAppend && existing.messages.length < 12 && nextTotalChars <= 50_000) {
-          const participant = createSpooledReplayParticipantForBufferedWork(
-            `text-fragment:${key}:${params.msg.message_id}`,
-          );
-          if (participant) {
-            existing.spooledReplayParticipants.push(participant);
-          }
-          existing.messages.push({ msg: params.msg, ctx: params.ctx, receivedAtMs: nowMs });
-          existing.promptContextMinTimestampMs = latestPromptContextMinTimestampMs(
-            existing.promptContextMinTimestampMs,
-            params.promptContextMinTimestampMs,
-          );
-          existing.promptContextAmbientWatermark = latestPromptContextAmbientWatermark(
-            existing.promptContextAmbientWatermark,
-            params.promptContextAmbientWatermark,
-          );
-          existing.dispatchDedupeClaims = mergeDispatchDedupeClaims(
-            existing.dispatchDedupeClaims,
-            params.dispatchDedupeClaims,
-          );
-          existing.channelIngressResolvers.push(params.channelIngressResolver);
-          scheduleTextFlush(existing);
-          return true;
+    const conversationKey = buildTelegramGroupPeerId(chatId, threadSpec);
+    cancelledCount = 0;
+    let lastCancelled: TelegramDebounceEntry | undefined;
+    inboundDebouncer.cancelKeyWhere(
+      buildTelegramInboundDebounceKey({ accountId, conversationKey, senderId }),
+      (entry) => {
+        const continuesCancelled =
+          lastCancelled !== undefined &&
+          isNearLimit(lastCancelled) &&
+          lastCancelled.debounceLane === "default" &&
+          entry.debounceLane === "default" &&
+          entry.msg.message_id === lastCancelled.msg.message_id + 1 &&
+          entry.msg.date - lastCancelled.msg.date <= 1;
+        if (updateIdOf(entry) > (stopUpdateId ?? Infinity) && !continuesCancelled) {
+          return false;
         }
-        clearTimeout(existing.timer);
-        textBuffer.delete(key);
-        await queueTextFlush(existing);
-      }
-      if (text.length >= 4000) {
-        const participant = createSpooledReplayParticipantForBufferedWork(
-          `text-fragment:${key}:${params.msg.message_id}`,
-        );
-        const entry: TextFragmentEntry = {
-          key,
-          storeAllowFrom: params.storeAllowFrom,
-          threadSpec: params.threadSpec,
-          messages: [{ msg: params.msg, ctx: params.ctx, receivedAtMs: nowMs }],
-          dispatchDedupeClaims: params.dispatchDedupeClaims,
-          spooledReplayParticipants: participant ? [participant] : [],
-          channelIngressResolvers: [params.channelIngressResolver],
-          ...promptContextBoundaryOptions(
-            params.promptContextMinTimestampMs,
-            params.promptContextAmbientWatermark,
-          ),
-          timer: setTimeout(() => {}, maxGapMs),
-        };
-        textBuffer.set(key, entry);
-        scheduleTextFlush(entry);
+        lastCancelled = entry;
         return true;
-      }
-    } else if (
-      text &&
-      params.isAbortControlMessage &&
-      (await params.isAuthorizedAbortControlMessage())
-    ) {
-      const existing = textBuffer.get(key);
-      if (existing) {
-        clearTimeout(existing.timer);
-        textBuffer.delete(key);
-        releaseDispatchDedupeClaims(existing.dispatchDedupeClaims);
-        settleSpooledReplayParticipants(existing.spooledReplayParticipants, { kind: "skipped" });
-      }
-    }
-    return false;
+      },
+    );
+    return cancelledCount;
+  };
+
+  const flushPending = async (key: string) => {
+    await inboundDebouncer.flushKey(key);
+    await handovers.get(key);
   };
 
   return {
+    cancelPending,
+    flushPending,
     inboundDebouncer,
-    resolveTelegramDebounceEntryMs,
-    shouldDebounceTelegramEntry,
     resolveTelegramDebounceLane,
-    handleTextFragment,
   };
 }

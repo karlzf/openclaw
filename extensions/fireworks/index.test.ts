@@ -1,9 +1,10 @@
 import type { ProviderRuntimeModel } from "openclaw/plugin-sdk/plugin-entry";
+import { registerSingleProviderPlugin } from "openclaw/plugin-sdk/plugin-test-runtime";
 import {
-  registerSingleProviderPlugin,
-  resolveProviderPluginChoice,
-} from "openclaw/plugin-sdk/plugin-test-runtime";
-import { describe, expect, it } from "vitest";
+  clearLiveCatalogCacheForTests,
+  type LiveModelCatalogFetchGuard,
+} from "openclaw/plugin-sdk/provider-catalog-live-runtime";
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createProviderDynamicModelContext,
   runSingleProviderCatalog,
@@ -17,214 +18,152 @@ import {
 } from "./provider-catalog.js";
 import { resolveThinkingProfile } from "./provider-policy-api.js";
 
-const FIREWORKS_KIMI_K2_6_MODEL_ID = "accounts/fireworks/models/kimi-k2p6";
-const FIREWORKS_KIMI_K2_6_TURBO_MODEL_ID = "accounts/fireworks/routers/kimi-k2p6-turbo";
+const { catalogFetch } = vi.hoisted(() => ({ catalogFetch: vi.fn<LiveModelCatalogFetchGuard>() }));
+vi.mock("openclaw/plugin-sdk/ssrf-runtime", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/ssrf-runtime")>()),
+  fetchWithSsrFGuard: catalogFetch,
+}));
 
-function createFireworksDefaultRuntimeModel(params: { reasoning: boolean }): ProviderRuntimeModel {
-  return {
-    id: FIREWORKS_DEFAULT_MODEL_ID,
-    name: FIREWORKS_DEFAULT_MODEL_ID,
-    provider: "fireworks",
-    api: "openai-completions",
-    baseUrl: FIREWORKS_BASE_URL,
-    reasoning: params.reasoning,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: FIREWORKS_DEFAULT_CONTEXT_WINDOW,
-    maxTokens: FIREWORKS_DEFAULT_MAX_TOKENS,
-  };
-}
+afterEach(() => {
+  clearLiveCatalogCacheForTests();
+  catalogFetch.mockReset();
+});
+
+const makeModel = (overrides: Partial<ProviderRuntimeModel> = {}): ProviderRuntimeModel => ({
+  id: FIREWORKS_DEFAULT_MODEL_ID,
+  name: FIREWORKS_DEFAULT_MODEL_ID,
+  provider: "fireworks",
+  api: "openai-completions",
+  baseUrl: FIREWORKS_BASE_URL,
+  reasoning: true,
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: FIREWORKS_DEFAULT_CONTEXT_WINDOW,
+  maxTokens: FIREWORKS_DEFAULT_MAX_TOKENS,
+  ...overrides,
+});
 
 describe("fireworks provider plugin", () => {
-  it("registers Fireworks with api-key auth wizard metadata", async () => {
-    const provider = await registerSingleProviderPlugin(fireworksPlugin);
-    const resolved = resolveProviderPluginChoice({
-      providers: [provider],
-      choice: "fireworks-api-key",
-    });
-
-    expect(provider.id).toBe("fireworks");
-    expect(provider.label).toBe("Fireworks");
-    expect(provider.aliases).toEqual(["fireworks-ai"]);
-    expect(provider.envVars).toEqual(["FIREWORKS_API_KEY"]);
-    expect(provider.auth).toHaveLength(1);
-    if (!resolved) {
-      throw new Error("expected Fireworks api-key auth choice");
-    }
-    expect(resolved.provider.id).toBe("fireworks");
-    expect(resolved.method.id).toBe("api-key");
+  let provider: Awaited<ReturnType<typeof registerSingleProviderPlugin>>;
+  beforeEach(async () => {
+    provider = await registerSingleProviderPlugin(fireworksPlugin);
   });
+  const resolveModel = (modelId: string, models = [makeModel()]) =>
+    provider.resolveDynamicModel?.(
+      createProviderDynamicModelContext({ provider: "fireworks", modelId, models }),
+    );
+  const thinkingProfile = (modelId: string) =>
+    provider.resolveThinkingProfile?.({ provider: "fireworks", modelId });
 
   it("builds the static Fireworks catalog", async () => {
-    const provider = await registerSingleProviderPlugin(fireworksPlugin);
-    const catalogProvider = await runSingleProviderCatalog({ catalog: provider.staticCatalog });
-
-    expect(catalogProvider.api).toBe("openai-completions");
-    expect(catalogProvider.baseUrl).toBe(FIREWORKS_BASE_URL);
-    const models = catalogProvider.models;
-    if (!models) {
-      throw new Error("expected Fireworks catalog models");
-    }
-    expect(models.map((model) => model.id)).toEqual([
-      FIREWORKS_DEFAULT_MODEL_ID,
-      FIREWORKS_KIMI_K2_6_MODEL_ID,
-      FIREWORKS_KIMI_K2_6_TURBO_MODEL_ID,
-    ]);
-    expect(models[0]?.name).toBe("GLM 5.2 Fast");
-    expect(models[0]?.reasoning).toBe(true);
-    expect(models[0]?.input).toEqual(["text"]);
-    expect(models[0]?.contextWindow).toBe(FIREWORKS_DEFAULT_CONTEXT_WINDOW);
-    expect(models[0]?.maxTokens).toBe(FIREWORKS_DEFAULT_MAX_TOKENS);
-    expect(models[0]?.cost).toEqual({
-      input: 2.1,
-      output: 6.6,
-      cacheRead: 0.21,
-      cacheWrite: 0,
-    });
-    expect(models[1]?.name).toBe("Kimi K2.6");
-    expect(models[1]?.reasoning).toBe(false);
-    expect(models[1]?.input).toEqual(["text", "image"]);
-    expect(models[1]?.contextWindow).toBe(262144);
-    expect(models[1]?.maxTokens).toBe(262144);
-    expect(models[1]?.cost).toEqual({
-      input: 0.95,
-      output: 4,
-      cacheRead: 0.16,
-      cacheWrite: 0,
-    });
-    expect(models[2]).toMatchObject({
-      name: "Kimi K2.6 Fast",
-      reasoning: false,
-      input: ["text", "image"],
-      contextWindow: 262144,
-      maxTokens: 256000,
-      cost: {
-        input: 2,
-        output: 8,
-        cacheRead: 0.3,
-        cacheWrite: 0,
-      },
+    const catalog = await runSingleProviderCatalog({ catalog: provider.staticCatalog });
+    expect(catalog).toMatchObject({ api: "openai-completions", baseUrl: FIREWORKS_BASE_URL });
+    expect(catalog.models).toHaveLength(1);
+    expect(catalog.models?.[0]).toMatchObject({
+      id: "accounts/fireworks/routers/glm-5p3-fast",
+      name: "GLM 5.3 Fast",
+      reasoning: true,
+      input: ["text"],
+      contextWindow: FIREWORKS_DEFAULT_CONTEXT_WINDOW,
+      maxTokens: FIREWORKS_DEFAULT_MAX_TOKENS,
     });
   });
 
-  it("resolves forward-compat Fireworks model ids from the default template", async () => {
-    const provider = await registerSingleProviderPlugin(fireworksPlugin);
-    const resolved = provider.resolveDynamicModel?.(
-      createProviderDynamicModelContext({
-        provider: "fireworks",
-        modelId: "accounts/fireworks/models/qwen3.6-plus",
-        models: [createFireworksDefaultRuntimeModel({ reasoning: true })],
-      }),
-    );
-
-    expect(resolved?.provider).toBe("fireworks");
-    expect(resolved?.id).toBe("accounts/fireworks/models/qwen3.6-plus");
-    expect(resolved?.api).toBe("openai-completions");
-    expect(resolved?.baseUrl).toBe(FIREWORKS_BASE_URL);
-    expect(resolved?.reasoning).toBe(true);
-    expect(resolved?.input).toEqual(["text", "image"]);
-  });
-
-  it("disables reasoning metadata for Fireworks Kimi dynamic models", async () => {
-    const provider = await registerSingleProviderPlugin(fireworksPlugin);
-    const resolved = provider.resolveDynamicModel?.(
-      createProviderDynamicModelContext({
-        provider: "fireworks",
-        modelId: "accounts/fireworks/models/kimi-k2p5",
-        models: [createFireworksDefaultRuntimeModel({ reasoning: true })],
-      }),
-    );
-
-    expect(resolved?.provider).toBe("fireworks");
-    expect(resolved?.id).toBe("accounts/fireworks/models/kimi-k2p5");
-    expect(resolved?.reasoning).toBe(false);
-    expect(resolved?.input).toEqual(["text", "image"]);
-  });
-
-  it("keeps Fireworks GLM dynamic models text-only", async () => {
-    const provider = await registerSingleProviderPlugin(fireworksPlugin);
-    const resolved = provider.resolveDynamicModel?.(
-      createProviderDynamicModelContext({
-        provider: "fireworks",
-        modelId: "accounts/fireworks/models/glm-5p1",
-        models: [createFireworksDefaultRuntimeModel({ reasoning: false })],
-      }),
-    );
-
-    expect(resolved?.provider).toBe("fireworks");
-    expect(resolved?.id).toBe("accounts/fireworks/models/glm-5p1");
-    expect(resolved?.input).toEqual(["text"]);
-  });
-
-  it("disables reasoning metadata for Fireworks Kimi k2.5 aliases", async () => {
-    const provider = await registerSingleProviderPlugin(fireworksPlugin);
-    const resolved = provider.resolveDynamicModel?.(
-      createProviderDynamicModelContext({
-        provider: "fireworks",
-        modelId: "accounts/fireworks/routers/kimi-k2.5-turbo",
-        models: [createFireworksDefaultRuntimeModel({ reasoning: true })],
-      }),
-    );
-
-    expect(resolved?.provider).toBe("fireworks");
-    expect(resolved?.id).toBe("accounts/fireworks/routers/kimi-k2.5-turbo");
-    expect(resolved?.reasoning).toBe(false);
-  });
-
-  it("defers manifest catalog models to core static-catalog resolution", async () => {
-    const provider = await registerSingleProviderPlugin(fireworksPlugin);
-    for (const modelId of [
-      FIREWORKS_DEFAULT_MODEL_ID,
-      FIREWORKS_KIMI_K2_6_MODEL_ID,
-      FIREWORKS_KIMI_K2_6_TURBO_MODEL_ID,
-    ]) {
-      const resolved = provider.resolveDynamicModel?.(
-        createProviderDynamicModelContext({
+  it.each([
+    { baseUrl: FIREWORKS_BASE_URL, shorten: true },
+    { baseUrl: "https://proxy.example.test/v1", shorten: false },
+  ])(
+    "keeps exact ids and uses readable names in the live catalog from $baseUrl",
+    async ({ baseUrl, shorten }) => {
+      const models = [
+        { id: "accounts/example/models/model-v1" },
+        { id: "accounts/example/routers/auto-fast", name: "accounts/example/routers/auto-fast" },
+        { id: "accounts/example/deployments/deploy-chat", display_name: "Hosted Chat" },
+        { id: "accounts/example/models/managed", display_name: "Auto-Fast" },
+        { id: "example/model-v1" },
+        { id: "example/custom-chat" },
+        { id: FIREWORKS_DEFAULT_MODEL_ID },
+      ];
+      catalogFetch.mockResolvedValue({
+        response: Response.json({ data: models }),
+        finalUrl: `${baseUrl}/models`,
+        release: async () => {},
+      });
+      assert(provider.catalog);
+      const result = await provider.catalog.run({
+        config: { models: { providers: { fireworks: { baseUrl, models: [] } } } },
+        env: {},
+        resolveProviderApiKey: () => ({ apiKey: "synthetic-key" }),
+        resolveProviderAuth: () => ({ apiKey: "synthetic-key", mode: "api_key", source: "env" }),
+      });
+      assert(result && "provider" in result);
+      expect(Object.fromEntries(result.provider.models.map(({ id, name }) => [id, name]))).toEqual({
+        "accounts/example/models/model-v1": shorten
+          ? "model-v1"
+          : "accounts/example/models/model-v1",
+        "accounts/example/routers/auto-fast": shorten
+          ? "auto-fast (example routers)"
+          : "accounts/example/routers/auto-fast",
+        "accounts/example/deployments/deploy-chat": "Hosted Chat",
+        "accounts/example/models/managed": "Auto-Fast",
+        "example/model-v1": shorten ? "model-v1 (example)" : "example/model-v1",
+        "example/custom-chat": shorten ? "custom-chat" : "example/custom-chat",
+        [FIREWORKS_DEFAULT_MODEL_ID]: "GLM 5.3 Fast",
+      });
+      expect(result.outcomes).toMatchObject([
+        {
           provider: "fireworks",
-          modelId,
-          models: [createFireworksDefaultRuntimeModel({ reasoning: false })],
-        }),
-      );
+          status: "ready",
+          modelIdCatalog: { modelIds: models.map(({ id }) => id) },
+        },
+      ]);
+    },
+  );
 
-      expect(resolved).toBeUndefined();
-    }
+  it.each([
+    undefined,
+    makeModel({
+      api: "openai-responses",
+      baseUrl: "https://models.example.test/v1",
+      headers: { "X-Route": "custom-template" },
+      contextWindow: 64_000,
+      maxTokens: 16_000,
+      cost: { input: 2, output: 3, cacheRead: 1, cacheWrite: 0 },
+    }),
+  ])("resolves forward-compat models with template %j", (model) => {
+    const template = model ?? makeModel();
+    const id = "accounts/fireworks/models/qwen3.6-plus";
+    const resolved = resolveModel(id, model ? [model] : []);
+    expect(resolved).toMatchObject({
+      ...template,
+      id,
+      name: id,
+      input: ["text", "image"],
+    });
+    expect(resolved?.headers).toEqual(template.headers);
   });
 
-  it("exposes off-only thinking policy for Fireworks Kimi models", async () => {
-    const provider = await registerSingleProviderPlugin(fireworksPlugin);
+  it.each([
+    ["kimi-k2p5-synthetic-test", false, ["text", "image"]],
+    ["glm-5p1", true, ["text"]],
+  ] as const)("sets reasoning and input metadata for %s", (name, reasoning, input) => {
+    const id = `accounts/fireworks/models/${name}`;
+    expect(resolveModel(id)).toMatchObject({ provider: "fireworks", id, reasoning, input });
+  });
 
+  it("defers manifest catalog models to core static-catalog resolution", () => {
+    expect(resolveModel(FIREWORKS_DEFAULT_MODEL_ID)).toBeUndefined();
+  });
+
+  it("exposes off-only thinking policy for Fireworks Kimi models", () => {
+    const modelId = "accounts/fireworks/models/kimi-k2.6-synthetic-test";
+    const offOnly = { levels: [{ id: "off" }], defaultLevel: "off" };
+    expect(thinkingProfile("accounts/fireworks/routers/kimi-k2.6-synthetic-test")).toEqual(offOnly);
+    expect(thinkingProfile(modelId)).toEqual(offOnly);
+    expect(thinkingProfile(FIREWORKS_DEFAULT_MODEL_ID)).toBeUndefined();
+    expect(resolveThinkingProfile({ modelId })).toEqual(offOnly);
     expect(
-      provider.resolveThinkingProfile?.({
-        provider: "fireworks",
-        modelId: FIREWORKS_KIMI_K2_6_TURBO_MODEL_ID,
-      }),
-    ).toEqual({
-      levels: [{ id: "off" }],
-      defaultLevel: "off",
-    });
-    expect(
-      provider.resolveThinkingProfile?.({
-        provider: "fireworks",
-        modelId: FIREWORKS_KIMI_K2_6_MODEL_ID,
-      }),
-    ).toEqual({
-      levels: [{ id: "off" }],
-      defaultLevel: "off",
-    });
-    expect(
-      provider.resolveThinkingProfile?.({
-        provider: "fireworks",
-        modelId: FIREWORKS_DEFAULT_MODEL_ID,
-      }),
-    ).toBeUndefined();
-    expect(resolveThinkingProfile({ modelId: FIREWORKS_KIMI_K2_6_MODEL_ID })).toEqual({
-      levels: [{ id: "off" }],
-      defaultLevel: "off",
-    });
-    expect(
-      resolveThinkingProfile({
-        modelId: "accounts/fireworks/models/qwen3.6-plus",
-      }),
+      resolveThinkingProfile({ modelId: "accounts/fireworks/models/qwen3.6-plus" }),
     ).toBeUndefined();
   });
 });

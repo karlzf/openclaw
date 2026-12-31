@@ -1,7 +1,9 @@
-// Env path guidance tests cover user-facing guidance for skill path environment config.
 import fs from "node:fs";
 import path from "node:path";
+import JSON5 from "json5";
 import { describe, expect, it } from "vitest";
+import { validateConfigObjectRaw } from "../../config/validation-core.js";
+import { resolveSkillConfig } from "./config.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..", "..");
 
@@ -12,15 +14,6 @@ type GuidanceCase = {
 };
 
 const CASES: GuidanceCase[] = [
-  {
-    file: "skills/session-logs/SKILL.md",
-    required: ["OPENCLAW_STATE_DIR"],
-    forbidden: [
-      "for f in ~/.openclaw/agents/<agentId>/sessions/*.jsonl",
-      'rg -l "phrase" ~/.openclaw/agents/<agentId>/sessions/*.jsonl',
-      "~/.openclaw/agents/<agentId>/sessions/<id>.jsonl",
-    ],
-  },
   {
     file: "skills/gh-issues/SKILL.md",
     required: ["OPENCLAW_CONFIG_PATH"],
@@ -70,6 +63,19 @@ const CASES: GuidanceCase[] = [
 ];
 
 describe("bundled skill env-path guidance", () => {
+  it("loads the API key from the Whisper configuration example", () => {
+    const guide = fs.readFileSync(
+      path.join(REPO_ROOT, "skills/openai-whisper-api/SKILL.md"),
+      "utf8",
+    );
+    const example = guide.match(/```json5\s+([\s\S]*?)```/u)?.[1];
+    const result = validateConfigObjectRaw(JSON5.parse(example ?? ""));
+    if (!result.ok) {
+      throw new Error(JSON.stringify(result.issues));
+    }
+    expect(resolveSkillConfig(result.config, "openai-whisper-api")?.apiKey).toBe("OPENAI_KEY_HERE");
+  });
+
   it.each(CASES)(
     "keeps $file aligned with OPENCLAW env overrides",
     ({ file, required, forbidden }) => {

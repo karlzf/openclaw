@@ -1,9 +1,16 @@
 {
   "id": "elevenlabs",
+  "categories": ["voice"],
+  "homepage": "https://elevenlabs.io/",
+  "privacyPolicyUrl": "https://elevenlabs.io/privacy-policy",
+  "termsOfServiceUrl": "https://elevenlabs.io/elevenapi-terms",
+  "providerNames": {
+    "elevenlabs": "ElevenLabs"
+  },
+  "capabilityCatalogEntry": "./capability-catalog.ts",
   "doctorContract": {
     "configRepair": true
   },
-  "icon": "https://cdn.simpleicons.org/elevenlabs",
   "activation": {
     "onStartup": false
   },

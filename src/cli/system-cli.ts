@@ -1,15 +1,17 @@
-// System CLI commands that call Gateway RPC methods for events, heartbeats, and presence.
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { Command } from "commander";
-import { formatDocsLink } from "../../packages/terminal-core/src/links.js";
-import { theme } from "../../packages/terminal-core/src/theme.js";
+import { sanitizeTerminalText } from "../../packages/terminal-core/src/safe-text.js";
 import { danger } from "../globals.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { defaultRuntime } from "../runtime.js";
+import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
 import { formatCliCommand } from "./command-format.js";
+import { throwExpectedCliError } from "./expected-cli-error.js";
 import { formatCliJsonFailure, rethrowExpectedCliError } from "./failure-output.js";
 import type { GatewayRpcOpts } from "./gateway-rpc.js";
 import { addGatewayClientOptions, callGatewayFromCli } from "./gateway-rpc.js";
+import { formatDocsHelp } from "./help-format.js";
 import { setCommandJsonMode } from "./program/json-mode.js";
 import { isSystemMachineOutput } from "./system-output-mode.js";
 
@@ -21,31 +23,30 @@ type SystemEventOpts = GatewayRpcOpts & {
 };
 type SystemGatewayOpts = GatewayRpcOpts & { json?: boolean };
 
-const normalizeWakeMode = (raw: unknown) => {
-  const mode = normalizeOptionalString(raw) ?? "";
-  if (!mode) {
-    return "next-heartbeat" as const;
-  }
-  if (mode === "now" || mode === "next-heartbeat") {
-    return mode;
-  }
-  throw new Error("--mode must be now or next-heartbeat");
-};
-
 async function runSystemGatewayCommand(
   opts: SystemGatewayOpts,
   action: () => Promise<unknown>,
   successText?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) {
+    return;
+  }
   const machineOutput = opts.json || successText === undefined;
   try {
     const result = await action();
+    if (signal?.aborted) {
+      return;
+    }
     if (machineOutput) {
       defaultRuntime.writeJson(result);
     } else {
       defaultRuntime.log(successText);
     }
   } catch (err) {
+    if (signal?.aborted) {
+      return;
+    }
     rethrowExpectedCliError(err);
     const message = formatErrorMessage(err);
     if (machineOutput) {
@@ -57,16 +58,11 @@ async function runSystemGatewayCommand(
   }
 }
 
-/** Register Gateway-backed system event, heartbeat, and presence commands. */
 export function registerSystemCli(program: Command) {
   const system = program
     .command("system")
     .description("System tools (events, heartbeat, presence)")
-    .addHelpText(
-      "after",
-      () =>
-        `\n${theme.muted("Docs:")} ${formatDocsLink("/cli/system", "docs.openclaw.ai/cli/system")}\n`,
-    );
+    .addHelpText("after", () => formatDocsHelp("/cli/system"));
   setCommandJsonMode(system, "output", ({ argv }) => isSystemMachineOutput(argv));
 
   addGatewayClientOptions(
@@ -86,11 +82,14 @@ export function registerSystemCli(program: Command) {
       async () => {
         const text = normalizeOptionalString(opts.text) ?? "";
         if (!text) {
-          throw new Error(
+          throwExpectedCliError(
             `--text is required. Example: ${formatCliCommand('openclaw system event --text "deploy finished"')}.`,
           );
         }
-        const mode = normalizeWakeMode(opts.mode);
+        const mode = normalizeOptionalString(opts.mode) ?? "next-heartbeat";
+        if (mode !== "now" && mode !== "next-heartbeat") {
+          throwExpectedCliError("--mode must be now or next-heartbeat");
+        }
         const sessionKey = normalizeOptionalString(opts.sessionKey);
         const result = await callGatewayFromCli(
           "wake",
@@ -98,7 +97,12 @@ export function registerSystemCli(program: Command) {
           sessionKey ? { mode, text, sessionKey } : { mode, text },
           { expectFinal: false },
         );
-        if (typeof result === "object" && result !== null && "ok" in result && !result.ok) {
+        if (typeof result?.ok !== "boolean") {
+          throwExpectedCliError(
+            "The Gateway returned an invalid wake response. The event may already be queued. Check the target session before retrying.",
+          );
+        }
+        if (!result.ok) {
           const reason =
             "reason" in result && typeof result.reason === "string"
               ? result.reason
@@ -113,50 +117,42 @@ export function registerSystemCli(program: Command) {
 
   const heartbeat = system.command("heartbeat").description("Heartbeat controls");
 
-  addGatewayClientOptions(
-    heartbeat
-      .command("last")
-      .description("Show the last heartbeat event")
-      .option("--json", "Output JSON", false),
-  ).action(async (opts: SystemGatewayOpts) => {
-    await runSystemGatewayCommand(opts, async () => {
-      return await callGatewayFromCli("last-heartbeat", opts, undefined, {
-        expectFinal: false,
-      });
-    });
-  });
-
-  for (const [name, enabled] of [
-    ["enable", true],
-    ["disable", false],
+  for (const [parent, name, description, method, params] of [
+    [heartbeat, "last", "Show the last heartbeat event", "last-heartbeat", undefined],
+    [heartbeat, "enable", "Enable heartbeats", "set-heartbeats", { enabled: true }],
+    [heartbeat, "disable", "Disable heartbeats", "set-heartbeats", { enabled: false }],
+    [system, "presence", "List system presence entries", "system-presence", undefined],
   ] as const) {
     addGatewayClientOptions(
-      heartbeat
-        .command(name)
-        .description(`${enabled ? "Enable" : "Disable"} heartbeats`)
-        .option("--json", "Output JSON", false),
+      parent.command(name).description(description).option("--json", "Output JSON", false),
     ).action(async (opts: SystemGatewayOpts) => {
-      await runSystemGatewayCommand(opts, async () => {
-        return await callGatewayFromCli(
-          "set-heartbeats",
-          opts,
-          { enabled },
-          { expectFinal: false },
-        );
-      });
+      const signal = method === "set-heartbeats" ? undefined : getAsyncWorkSignal();
+      await runSystemGatewayCommand(
+        opts,
+        async () => {
+          const res = await callGatewayFromCli(method, opts, params, { expectFinal: false });
+          const ok = params && isRecord(res) && res.ok === true && res.enabled === params.enabled;
+          if (method !== "set-heartbeats" || ok) {
+            return res;
+          }
+          const inspectCommand = formatCliCommand("openclaw automations list --all --json");
+          if (isRecord(res) && res.ok === false) {
+            const rawReason = normalizeOptionalString(res.reason);
+            const reason = rawReason
+              ? normalizeOptionalString(sanitizeTerminalText(rawReason))
+              : undefined;
+            const change = params.enabled ? "enable" : "disable";
+            return throwExpectedCliError(
+              `The Gateway rejected the request to ${change} heartbeats${reason ? ` (${reason})` : ""}. Run \`${inspectCommand}\` against the same Gateway to check heartbeat automations before retrying.`,
+            );
+          }
+          return throwExpectedCliError(
+            `The Gateway didn’t confirm the requested heartbeat state. Some automations may already have changed. Before retrying, run \`${inspectCommand}\` against the same Gateway.`,
+          );
+        },
+        undefined,
+        signal,
+      );
     });
   }
-
-  addGatewayClientOptions(
-    system
-      .command("presence")
-      .description("List system presence entries")
-      .option("--json", "Output JSON", false),
-  ).action(async (opts: SystemGatewayOpts) => {
-    await runSystemGatewayCommand(opts, async () => {
-      return await callGatewayFromCli("system-presence", opts, undefined, {
-        expectFinal: false,
-      });
-    });
-  });
 }

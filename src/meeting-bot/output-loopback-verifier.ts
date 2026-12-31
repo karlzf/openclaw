@@ -12,7 +12,7 @@ const OUTPUT_LOOPBACK_SHORT_CORRELATION_THRESHOLD = 0.98;
 const OUTPUT_LOOPBACK_RMS_THRESHOLD = 8;
 const OUTPUT_LOOPBACK_PEAK_THRESHOLD = 32;
 
-type MeetingOutputLoopbackHealth = {
+export type MeetingOutputLoopbackHealth = {
   lastOutputLoopbackAt?: string;
   lastOutputLoopbackCorrelation?: number;
   lastOutputLoopbackPeak?: number;
@@ -126,12 +126,9 @@ function fingerprintCorrelation(pcm: Buffer, startSample: number, fingerprint: O
   return Math.abs(covariance * (fingerprint.referenceVariance * inputVariance) ** -0.5);
 }
 
-/** Correlates sink audio with the same waveform returning on the microphone capture path. */
 export function createMeetingOutputLoopbackVerifier(options: {
   audioFormat: MeetingRealtimeAudioFormat;
-  now?: () => number;
 }) {
-  const now = options.now ?? Date.now;
   const sampleRate = options.audioFormat === "g711-ulaw-8khz" ? 8_000 : 24_000;
   const fullReferenceBytes = sampleRate * OUTPUT_LOOPBACK_REFERENCE_MS * 0.001 * 2;
   const maxInputHistoryBytes = sampleRate * OUTPUT_LOOPBACK_INPUT_HISTORY_MS * 0.001 * 2;
@@ -139,7 +136,8 @@ export function createMeetingOutputLoopbackVerifier(options: {
   let generationVerified = false;
   let outputGeneration = 0;
   let verifiedOutputGeneration: number | undefined;
-  let inputPcm: Buffer = Buffer.alloc(0);
+  let inputStorage = Buffer.alloc(0);
+  let inputPcm: Buffer = inputStorage;
   let nextInputStartSample = 0;
   let outputFingerprint: OutputFingerprint | undefined;
   let pendingOutputPcm: Buffer = Buffer.alloc(0);
@@ -151,18 +149,52 @@ export function createMeetingOutputLoopbackVerifier(options: {
   let lastOutputLoopbackPeak: number | undefined;
   let lastOutputLoopbackRms: number | undefined;
 
+  const clearCorrelationScratch = () => {
+    inputStorage = Buffer.alloc(0);
+    inputPcm = inputStorage;
+    nextInputStartSample = 0;
+    outputFingerprint = undefined;
+    pendingOutputPcm = Buffer.alloc(0);
+  };
+
   const resetGeneration = (started: boolean) => {
     generationStarted = started;
     generationVerified = false;
     if (started) {
       outputGeneration += 1;
     }
-    inputPcm = Buffer.alloc(0);
-    nextInputStartSample = 0;
-    outputFingerprint = undefined;
-    pendingOutputPcm = Buffer.alloc(0);
+    clearCorrelationScratch();
     outputObservationDeadlineMs = Number.NEGATIVE_INFINITY;
     outputQueuedUntilMs = Number.NEGATIVE_INFINITY;
+  };
+
+  const appendInput = (decoded: Buffer) => {
+    const totalBytes = inputPcm.byteLength + decoded.byteLength;
+    const droppedBytes = Math.max(0, totalBytes - maxInputHistoryBytes);
+    if (droppedBytes > 0) {
+      nextInputStartSample = Math.max(0, nextInputStartSample - Math.floor(droppedBytes * 0.5));
+    }
+    if (inputPcm.byteLength === 0) {
+      inputPcm = droppedBytes > 0 ? decoded.subarray(droppedBytes) : decoded;
+      return;
+    }
+    const retained = droppedBytes > 0 ? inputPcm.subarray(droppedBytes) : inputPcm;
+    const length = totalBytes - droppedBytes;
+    let start = retained.byteOffset - inputStorage.byteOffset;
+    if (start + length > inputStorage.byteLength) {
+      const capacity = Math.min(length * 2, maxInputHistoryBytes + fullReferenceBytes);
+      if (capacity > inputStorage.byteLength) {
+        inputStorage = Buffer.alloc(capacity);
+      }
+      retained.copy(inputStorage);
+      start = 0;
+    }
+    decoded.copy(
+      inputStorage,
+      start + retained.byteLength,
+      Math.max(0, decoded.byteLength - length),
+    );
+    inputPcm = inputStorage.subarray(start, start + length);
   };
 
   const refreshFingerprint = (fingerprint: OutputFingerprint) => {
@@ -172,21 +204,11 @@ export function createMeetingOutputLoopbackVerifier(options: {
     nextInputStartSample = Math.max(0, inputSampleCount - rescanTailSamples);
   };
 
-  const consumePendingOutput = (allowShortReference: boolean) => {
+  const consumePendingOutput = () => {
     const pendingBytes = pendingOutputPcm.byteLength;
-    for (let end = pendingBytes; end >= fullReferenceBytes; end -= fullReferenceBytes) {
-      const candidate = pendingOutputPcm.subarray(end - fullReferenceBytes, end);
+    for (let end = pendingBytes; end > 0; end -= fullReferenceBytes) {
+      const candidate = pendingOutputPcm.subarray(Math.max(0, end - fullReferenceBytes), end);
       const fingerprint = createOutputFingerprint(candidate, fullReferenceBytes);
-      if (fingerprint) {
-        pendingOutputPcm = Buffer.alloc(0);
-        refreshFingerprint(fingerprint);
-        return;
-      }
-    }
-    const residualBytes = pendingBytes % fullReferenceBytes;
-    if (residualBytes > 0) {
-      const residual = pendingOutputPcm.subarray(0, residualBytes);
-      const fingerprint = createOutputFingerprint(residual, fullReferenceBytes);
       if (fingerprint) {
         pendingOutputPcm = Buffer.alloc(0);
         refreshFingerprint(fingerprint);
@@ -197,13 +219,6 @@ export function createMeetingOutputLoopbackVerifier(options: {
       pendingBytes > fullReferenceBytes
         ? pendingOutputPcm.subarray(pendingBytes - fullReferenceBytes)
         : pendingOutputPcm;
-    if (!outputFingerprint && allowShortReference && pendingOutputPcm.byteLength > 0) {
-      const fingerprint = createOutputFingerprint(pendingOutputPcm, fullReferenceBytes);
-      if (fingerprint) {
-        pendingOutputPcm = Buffer.alloc(0);
-        refreshFingerprint(fingerprint);
-      }
-    }
   };
 
   return {
@@ -214,7 +229,7 @@ export function createMeetingOutputLoopbackVerifier(options: {
       resetGeneration(false);
     },
     recordInput(audio: Buffer): void {
-      const capturedAtMs = now();
+      const capturedAtMs = Date.now();
       if (
         !generationStarted ||
         generationVerified ||
@@ -225,15 +240,7 @@ export function createMeetingOutputLoopbackVerifier(options: {
       }
       const decoded = decodeMeetingAudio(audio, options.audioFormat);
       const chunkStats = readPcm16AudioStats(decoded);
-      const combinedInput = inputPcm.byteLength > 0 ? Buffer.concat([inputPcm, decoded]) : decoded;
-      const droppedInputBytes = Math.max(0, combinedInput.byteLength - maxInputHistoryBytes);
-      inputPcm = droppedInputBytes > 0 ? combinedInput.subarray(droppedInputBytes) : combinedInput;
-      if (droppedInputBytes > 0) {
-        nextInputStartSample = Math.max(
-          0,
-          nextInputStartSample - Math.floor(droppedInputBytes * 0.5),
-        );
-      }
+      appendInput(decoded);
       const fingerprint = outputFingerprint;
       if (!fingerprint || !hasSignal(chunkStats)) {
         return;
@@ -264,12 +271,13 @@ export function createMeetingOutputLoopbackVerifier(options: {
         lastOutputLoopbackCorrelation = matchedCorrelation;
         lastOutputLoopbackPeak = matchedStats.peak;
         lastOutputLoopbackRms = matchedStats.rms;
+        clearCorrelationScratch();
         return;
       }
       nextInputStartSample = Math.max(0, lastStartSample + 1);
     },
     recordOutput(audio: Buffer): void {
-      const outputAtMs = now();
+      const outputAtMs = Date.now();
       if (
         !generationStarted ||
         (outputObservationDeadlineMs !== Number.NEGATIVE_INFINITY &&
@@ -280,19 +288,22 @@ export function createMeetingOutputLoopbackVerifier(options: {
       if (audio.byteLength === 0) {
         return;
       }
-      const decoded = decodeMeetingAudio(audio, options.audioFormat);
-      const durationMs = decoded.byteLength * 0.5 * sampleRate ** -1 * 1_000;
+      const samples =
+        options.audioFormat === "g711-ulaw-8khz" ? audio.byteLength : audio.byteLength * 0.5;
+      const durationMs = samples * sampleRate ** -1 * 1_000;
       outputQueuedUntilMs = Math.max(outputAtMs, outputQueuedUntilMs) + durationMs;
-      pendingOutputPcm = Buffer.concat([pendingOutputPcm, decoded]);
-      if (!outputFingerprint) {
-        consumePendingOutput(true);
-      } else if (pendingOutputPcm.byteLength >= fullReferenceBytes) {
-        consumePendingOutput(false);
-      }
       outputObservationDeadlineMs = Math.max(
         outputObservationDeadlineMs,
         outputQueuedUntilMs + OUTPUT_LOOPBACK_OBSERVATION_WINDOW_MS,
       );
+      if (generationVerified) {
+        return;
+      }
+      const decoded = decodeMeetingAudio(audio, options.audioFormat);
+      pendingOutputPcm = Buffer.concat([pendingOutputPcm, decoded]);
+      if (!outputFingerprint || pendingOutputPcm.byteLength >= fullReferenceBytes) {
+        consumePendingOutput();
+      }
     },
     getHealth(): MeetingOutputLoopbackHealth {
       return {

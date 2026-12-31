@@ -1,5 +1,5 @@
 ---
-summary: "Hubs that link to every OpenClaw doc"
+summary: "Hubs that link the main OpenClaw docs"
 read_when:
   - You want a complete map of the documentation
 title: "Docs hubs"
@@ -9,26 +9,26 @@ title: "Docs hubs"
 If you are new to OpenClaw, start with [Getting Started](/start/getting-started).
 </Note>
 
-Use these hubs to discover every page, including deep dives and reference docs that don't appear in the left nav.
+Use these hubs to discover more of the documentation, including deep dives and reference docs that don't appear in the left nav.
 
 ## Start here
 
 - [Index](/)
 - [Getting Started](/start/getting-started)
 - [Onboarding](/start/onboarding)
-- [Onboarding (CLI)](/start/wizard)
 - [Setup](/start/setup)
-- [Dashboard (local Gateway)](http://127.0.0.1:18789/)
+- [Dashboard](/web/dashboard) - on the Gateway host it opens at `http://127.0.0.1:18789/`
 - [Help](/help)
 - [Docs directory](/start/docs-directory)
 - [Configuration](/gateway/configuration)
 - [Configuration examples](/gateway/configuration-examples)
 - [OpenClaw assistant](/start/openclaw)
-- [Showcase](/start/showcase)
 - [Lore](/start/lore)
 
 ## Installation + updates
 
+- [Install overview](/install)
+- [Installer](/install/installer)
 - [Docker](/install/docker)
 - [Nix](/install/nix)
 - [Updating / rollback](/install/updating)
@@ -66,7 +66,7 @@ Use these hubs to discover every page, including deep dives and reference docs t
 ## Providers + ingress
 
 - [Chat channels hub](/channels)
-- [Model providers hub](/providers/models)
+- [Model providers hub](/providers)
 - [Discord](/channels/discord)
 - [iMessage](/channels/imessage)
 - [Mattermost](/channels/mattermost)
@@ -115,7 +115,7 @@ Use these hubs to discover every page, including deep dives and reference docs t
 - [Agent send CLI](/tools/agent-send)
 - [Terminal UI](/web/tui)
 - [Browser control](/tools/browser)
-- [Browser (Linux troubleshooting)](/tools/browser-linux-troubleshooting)
+- [Browser (Linux troubleshooting)](/tools/browser/troubleshooting#linux)
 - [Polls](/cli/message)
 
 ## Nodes, media, voice
@@ -140,7 +140,7 @@ Use these hubs to discover every page, including deep dives and reference docs t
 
 ## macOS companion app (advanced)
 
-- [macOS dev setup](/platforms/mac/dev-setup)
+- [macOS dev setup](https://github.com/openclaw/openclaw/blob/main/contributing/platforms/mac/dev-setup.md)
 - [macOS menu bar](/platforms/mac/menu-bar)
 - [macOS voice wake](/platforms/mac/voicewake)
 - [macOS voice overlay](/platforms/mac/voice-overlay)
@@ -173,15 +173,12 @@ Use these hubs to discover every page, including deep dives and reference docs t
 ## Workspace + templates
 
 - [Skills](/tools/skills)
-- [ClawHub](/clawhub)
 - [Skills config](/tools/skills-config)
 - [Default AGENTS](/reference/AGENTS.default)
 - [Templates: AGENTS](/reference/templates/AGENTS)
 - [Templates: BOOTSTRAP](/reference/templates/BOOTSTRAP)
-- [Retired HEARTBEAT.md workspace file](/reference/templates/HEARTBEAT)
 - [Templates: IDENTITY](/reference/templates/IDENTITY)
 - [Templates: SOUL](/reference/templates/SOUL)
-- [Templates: AGENTS](/reference/templates/AGENTS)
 - [Templates: USER](/reference/templates/USER)
 
 ## Project
@@ -190,8 +187,8 @@ Use these hubs to discover every page, including deep dives and reference docs t
 
 ## Testing + release
 
-- [Testing](/reference/test)
-- [Release policy](/reference/RELEASING)
+- [Testing](https://github.com/openclaw/openclaw/blob/main/contributing/reference/test.md)
+- [Release policy](https://github.com/openclaw/openclaw/blob/main/contributing/reference/RELEASING.md)
 - [Device models](/reference/device-models)
 
 ## Related

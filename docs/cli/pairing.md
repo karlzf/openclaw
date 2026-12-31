@@ -2,19 +2,14 @@
 summary: "CLI reference for `openclaw pairing` (approve/list pairing requests)"
 read_when:
   - You're using pairing-mode DMs and need to approve senders
-title: "Pairing"
+title: "Pairing CLI"
 ---
 
 # `openclaw pairing`
 
-Approve or inspect DM pairing requests for channels that support pairing (chat DMs only - node/device pairing uses `openclaw devices`).
+List and approve people who want to send direct messages to your agent. For devices and nodes, use [`openclaw devices`](/cli/devices).
 
-Related: [Pairing flow](/channels/pairing)
-
-The same pending requests can be reviewed in the Control UI under **Settings →
-Channels → DM access requests**. The Control UI supports approve, optional
-requester notification, and dismiss. Dismiss removes the current request but does
-not permanently block the sender.
+You can also review these requests in the Control UI under **Settings → Channels → DM access requests**. See [Channel pairing](/channels/pairing) for how pairing works.
 
 ## Commands
 
@@ -25,43 +20,41 @@ openclaw pairing list telegram --json
 
 openclaw pairing approve <code>
 openclaw pairing approve telegram <code>
+openclaw pairing approve telegram <code> --owner
 openclaw pairing approve --channel telegram --account work <code> --notify
 ```
 
+Name the channel by position or with `--channel`. You can omit it when only one channel supports pairing.
+
+Both commands need `operator.admin` when the Gateway is running. If the Gateway refuses the command, update the Gateway, or stop it and retry. If the result of an approval is unclear, run `pairing list` and check the channel allowlist before you approve again.
+
 ## `pairing list`
 
-List pending pairing requests for one channel.
-
-| Option                  | Description                           |
-| ----------------------- | ------------------------------------- |
-| `[channel]`             | positional channel id                 |
-| `--channel <channel>`   | explicit channel id                   |
-| `--account <accountId>` | account id for multi-account channels |
-| `--json`                | machine-readable output               |
-
-If multiple pairing-capable channels are configured, pass a channel positionally or with `--channel`. Extension channels work as long as the channel id is valid.
+| Option                  | Description                                                                                                   |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `--channel <channel>`   | Channel ID.                                                                                                   |
+| `--account <accountId>` | Show one channel account. Default: all accounts.                                                              |
+| `--json`                | Print `{ channel, requests }`. Each request has `id`, `code`, `createdAt`, `lastSeenAt`, and optional `meta`. |
 
 ## `pairing approve`
 
-Approve a pending pairing code and allow that sender.
+Approving a code lets that sender message the agent. It does not make them an owner.
 
-Usage:
-
-- `openclaw pairing approve <channel> <code>`
-- `openclaw pairing approve --channel <channel> <code>`
-- `openclaw pairing approve <code>` when exactly one pairing-capable channel is configured
-
-Options: `--channel <channel>`, `--account <accountId>`, `--notify` (send a confirmation back to the requester on the same channel).
+| Option                  | Description                                                                         |
+| ----------------------- | ----------------------------------------------------------------------------------- |
+| `--channel <channel>`   | Channel ID.                                                                         |
+| `--account <accountId>` | Restrict the approval to one channel account.                                       |
+| `--notify`              | Tell the sender on the same channel that they were approved.                        |
+| `--owner`               | Also make this sender the first command owner. Works only when no owner is set yet. |
 
 ### Owner bootstrap
 
-If `commands.ownerAllowFrom` is empty when you approve a pairing code, the CLI also records the approved sender as the command owner, using a channel-scoped entry such as `telegram:123456789`. This only bootstraps the first owner - later pairing approvals never replace or expand `commands.ownerAllowFrom`. The Control UI presents this elevation as a separate `operator.admin`-protected checkbox instead of applying it automatically.
+A command owner can run owner-only commands such as `/diagnostics`, `/export-session`, `/export-trajectory`, and `/config`, and can approve exec requests. Owners are listed in `commands.ownerAllowFrom`, for example `account:telegram:work:123456789` for one account or `telegram:123456789` for the channel.
 
-The command owner is the human operator account allowed to run owner-only commands and approve dangerous actions such as `/diagnostics`, `/export-session`, `/export-trajectory`, `/config`, and exec approvals. Pairing only lets a sender talk to the agent; it does not by itself grant owner privileges beyond this one-time bootstrap.
-
-If you approved a sender before this bootstrap existed, run `openclaw doctor`; it warns when no command owner is configured and shows the exact `openclaw config set commands.ownerAllowFrom ...` command to fix it.
+A code works only once. If you approved a sender without `--owner`, run [`openclaw doctor`](/cli/doctor). When no owner is set, it prints the exact `openclaw config set commands.ownerAllowFrom ...` command to use.
 
 ## Related
 
 - [CLI reference](/cli)
 - [Channel pairing](/channels/pairing)
+- [`openclaw qr`](/cli/qr) — mobile/device bootstrap QR and setup code, not a channel DM pairing code

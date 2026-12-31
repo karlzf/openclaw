@@ -2,50 +2,25 @@
 summary: "iOS node app: connect to the Gateway, pairing, device capabilities, and troubleshooting"
 read_when:
   - Pairing or reconnecting the iOS node
+  - Starting live voice with Siri or Shortcuts
   - Using voice input and spoken replies on Apple Watch
+  - Setting up standalone Apple Watch voice
   - Enabling or troubleshooting the direct Apple Watch node
   - Running the iOS app from source
-  - Debugging gateway discovery or iOS node commands
+  - Debugging Gateway discovery or iOS node commands
   - Choosing colors for native chat sessions
+  - Snoozing or waking a session
 title: "iOS app"
 ---
 
-Availability: iPhone app builds are distributed through Apple channels when enabled for a release. Local development builds can also run from source.
+Install the iPhone app from the [App Store](https://apps.apple.com/app/openclaw-ai-that-does-things/id6780396132).
+
+The app requires iOS 26.2 or iPadOS 26.2 or later.
 
 ## What it does
 
-- Connects to a Gateway over WebSocket (LAN or tailnet).
-- Exposes node capabilities: Screen snapshot, Camera capture, Location, Talk mode, Voice wake, and opt-in Health summaries.
-- Receives `node.invoke` commands and reports node status events.
-- Browses the selected agent's workspace read-only from the Agents surface (Files): directory drill-down, syntax-highlighted text previews, image previews, and share-sheet export. No write operations; previews are size-capped by the gateway.
-- Keeps a small read-only offline cache of recent chat sessions and transcripts per paired gateway: cold opens paint the last known transcript immediately and refresh once the gateway responds, recent chats stay browsable while disconnected, and reset/forget purges the protected local cache.
-- Queues text messages sent while disconnected in a durable per-gateway outbox (up to 50): queued bubbles show in the transcript, flush in order on reconnect with idempotent retries, remain durable until canonical history confirms the send, retry with backoff before surfacing a retry/delete action, and expire instead of sending after 48 hours offline; reset/forget clears the queue with the cache.
-- Chat is the single text-and-voice surface. Chat actions can open the full Sessions screen without leaving Chat and can show or hide assistant reasoning and tool activity. Tap the microphone for draft dictation, open its menu to record a voice note, or use the inline Talk control for realtime voice; the Talk control animates from live microphone or playback level while listening or speaking.
-- Chat accepts images from the photo picker, camera, Files, paste, and the iOS share sheet. Assistant-generated images render inline from short-lived Gateway artifact URLs, open in a full-screen preview, and remain available after reconnect or history reload without storing image bytes in the transcript cache.
-- Renders completed Mermaid code fences as inline diagrams, with source/copy controls and a full-screen zoomable preview. Diagram rendering uses bundled assets and works offline.
-- **Settings -> OpenClaw** opens a dedicated Gateway settings assistant when the operator connection has `operator.admin` and the Gateway supports `openclaw.chat`. Its setup conversation stays separate from ordinary Chat, redacts secret replies locally, and moves to Chat only after you tap **Open Chat**.
-- Speaks assistant messages on demand: long-press a message in Chat and choose **Listen**. The app plays supported gateway `tts.speak` clips with the configured TTS provider and falls back to on-device speech when gateway audio is unavailable or unplayable. Playback stops on session switch or backgrounding.
-
-## Session colors
-
-Long-press a session in the sidebar or Sessions screen to open its session actions, then choose **Color**. Select red, blue, green, yellow, purple, orange, pink, or cyan. **Default** clears the color.
-
-A colored session has a narrow leading stripe in session lists and a small dot beside its title in Chat. Unset colors show neither marker. The Gateway stores color names, not hex values; the app adjusts their hues for light and dark appearances.
-
-## Diagrams in chat
-
-Use a fenced `mermaid` block to display a diagram. A diagram renders when its
-closing fence arrives or the response finishes; an incomplete streaming fence
-stays readable as code. Ordinary code fences keep their usual presentation.
-
-Tap the diagram to open a full-screen preview with pinch-to-zoom. The corner menu
-lets you switch between the diagram and its source, and the copy button copies
-the complete source. If rendering fails, the source remains available; temporary
-failures offer **Retry diagram**.
-
-Local source builds generate the bundled renderer during `pnpm ios:gen`. Run
-`pnpm install` from the repository root before generating the Xcode project so
-the pinned renderer dependencies are available.
+- Connects to a Gateway over WebSocket (LAN or tailnet) and exposes node capabilities: Screen snapshot, Camera capture, Location, Talk mode, Voice wake, and opt-in [Health summaries](/platforms/ios-healthkit).
+- Provides native Chat, Sessions, Automations, approvals, agent questions, and a read-only workspace browser (**Agents → Files**). **Settings → Advanced** opens the embedded Dashboard for everything else.
 
 ## Requirements
 
@@ -57,76 +32,47 @@ the pinned renderer dependencies are available.
 
 ## Quick start (pair + connect)
 
-On first launch the app walks through a short pairing explainer, then Gateway
-setup. It does not present an aggregate permissions page. Optional access is
-requested when you use the related feature, or after you tap **Continue** for
-that permission under **Settings** -> **Permissions** -> **Privacy & Access**.
-**Continue** immediately presents the native iOS authorization prompt. You can
-change granted access later in the iOS Settings app.
+### Connect with an existing account
 
-1. Start an authenticated Gateway with a route your phone can reach. Tailscale
-   Serve is the recommended remote path:
+For a Gateway behind Cloudflare Access, paste its secure WebSocket address in the setup field (or scan a QR that contains only the address):
+
+```text
+wss://gateway.example.com
+```
+
+Keep any Gateway context path, but omit query strings and fragments. Complete the [Cloudflare Access sign-in](#cloudflare-access-sign-in) when prompted.
+
+An address QR contains no credential, so never put tokens or authenticated links in it. Device approval still applies; operator connections can use [trusted-proxy automatic device approval](/gateway/trusted-proxy-auth#automatic-device-approval), but signing in does not approve the iPhone's node role.
+
+### Connect with an administrator-issued setup code
+
+1. Start an authenticated Gateway with a route your phone can reach. Tailscale Serve is the recommended remote path:
 
 ```bash
 openclaw gateway --port 18789 --tailscale serve
 ```
 
-For a trusted same-LAN setup, use an authenticated `gateway.bind: "lan"`
-instead. The default loopback bind is not reachable from a phone. If the
-Gateway has not been configured yet, run `openclaw onboard` first so setup-code
-creation has a token or password auth path.
+For a trusted same-LAN setup, use an authenticated `gateway.bind: "lan"` instead. The default loopback bind is not reachable from a phone. If the Gateway is not configured yet, run `openclaw onboard` first so setup-code creation has a token or password auth path.
 
-2. Open the [Control UI](/web/control-ui), select **Nodes**, and click
-   **Pair device** on the **Devices** page. Full access is recommended
-   and selected by default; choose Limited access only when you want to omit
-   administrative Gateway controls, then click **Create setup code**.
+2. Open the [Control UI](/web/control-ui), select **Settings → Devices**, and click **Connect a device**. Full access is selected by default; choose Limited access only to omit administrative Gateway controls. Click **Create setup code**.
 
-3. In the iOS app, open **Settings** -> **Gateway**, scan the QR code (or paste
-   the setup code), and connect.
+3. In the iOS app, open **Settings** -> **Gateway**, scan the QR code (or paste the setup code), and connect. Use a mobile setup code from Control UI or [`openclaw qr`](/cli/qr), not a join URL from [`openclaw devices join-code`](/cli/devices#openclaw-devices-join-code).
 
-   Paired gateways remain in the **Gateways** list. The checkmark identifies
-   the focused gateway; use the bolt control on another row to keep its
-   operator session connected at the same time. Switching focus does not
-   disconnect other enabled gateways. Only the focused gateway receives the
-   iPhone's capability-bearing node session, so camera, screen, location, and
-   other device commands always have one unambiguous owner. iOS may suspend
-   these foreground connections after the app enters the background.
+4. The official app connects automatically. If **Pending approval** shows a request, review its role and scopes before approving it.
+   - If **Settings → Gateway** says your role limits access, ask an administrator to change your [role](/gateway/operator-scopes), then reconnect. Pairing again cannot change your role.
+   - If the device has limited access, choose **Upgrade access** and pair again with a full-access code. Plaintext LAN `ws://` setup limits device access, so configure `wss://` or Tailscale Serve first.
+   - Full-access connections also set up the **OpenClaw Share** extension. Limited connections need separate Share approval. To restore revoked Share access, set up the app again with a full-access code, then run `openclaw devices approve`.
 
-4. The official app connects automatically. If **Pending approval** shows a
-   request, review its role and scopes before approving it.
-
-   **Settings → Gateway** shows whether the saved operator connection has
-   **Full** or **Limited** access. Plaintext LAN `ws://` setup is automatically
-   limited for bearer-token safety. If it is limited, configure `wss://` or
-   Tailscale Serve, scan a new full-access code from Control UI or `openclaw qr`,
-   then reconnect to enable settings and upgrades.
-
-The Control UI button requires an already paired session with `operator.admin`.
-As a terminal fallback, pick a discovered gateway in the iOS app (or enable
-Manual Host and enter host/port), then approve the request on the Gateway host:
+The Control UI button requires an already paired session with `operator.admin`. As a terminal fallback, pick a discovered Gateway in the app (or enable Manual Host and enter host/port), then approve the request on the Gateway host:
 
 ```bash
 openclaw devices list
 openclaw devices approve <requestId>
 ```
 
-If the app retries pairing with changed auth details (role/scopes/public key), the previous pending request is superseded and a new `requestId` is created. Run `openclaw devices list` again before approval.
+If the app retries pairing with changed auth details (role, scopes, or public key), a new `requestId` replaces the pending one. Run `openclaw devices list` again before approval.
 
-Optional: if the iOS node always connects from a tightly controlled subnet, you can opt in to first-time node auto-approval with explicit CIDRs or exact IPs:
-
-```json5
-{
-  gateway: {
-    nodes: {
-      pairing: {
-        autoApproveCidrs: ["192.168.1.0/24"],
-      },
-    },
-  },
-}
-```
-
-This is disabled by default. It applies only to fresh `role: node` pairing with no requested scopes. Operator/browser pairing and any role, scope, metadata, or public-key change still require manual approval.
+Optional: to auto-approve first-time node pairing from a trusted subnet, set `gateway.nodes.pairing.autoApproveCidrs` (off by default). See [trusted-CIDR node auto-approve](/channels/pairing#optional-trusted-cidr-node-auto-approve).
 
 5. Verify connection:
 
@@ -135,210 +81,225 @@ openclaw nodes status
 openclaw gateway call node.list --params "{}"
 ```
 
-## Health summaries
+## Multiple Gateways
 
-The iOS node can return an opt-in, read-only HealthKit aggregate for the current
-calendar day. iOS device consent and explicit Gateway command authorization are
-independent gates. See [HealthKit summaries](/platforms/ios-healthkit) for
-setup, invocation, payload fields, privacy behavior, and troubleshooting.
+**Settings → Gateway** lists every paired Gateway. The checkmark marks the focused Gateway; the bolt control on another row keeps its operator session connected too. Only the focused Gateway gets the node session and device commands.
+
+- Credentials, TLS trust, cached chats, and queued messages are stored per Gateway. Swipe a Gateway to **Forget** it and remove all of these.
+- The sidebar's top-right Gateway button opens **Add Gateway** or a quick picker. Drafts do not move between Gateways.
+- Demo and screenshot mode hide saved Gateways. Scan a QR code or paste a setup code to connect a real Gateway.
+
+## Discovery paths
+
+### Bonjour (LAN)
+
+The app browses `_openclaw-gw._tcp` on `local.` and, when configured, the wide-area DNS-SD discovery domain.
+
+### Tailnet (cross-network)
+
+If mDNS is blocked, use a unicast DNS-SD zone (example: `openclaw.internal.`) and Tailscale split DNS. See [Bonjour](/gateway/bonjour) for the CoreDNS example.
+
+### Manual host/port
+
+Open **Settings → Gateway**, enable **Use Manual Gateway**, and enter the Gateway host and port (default `18789`).
+
+- A Tailscale Serve name (ending in `.ts.net`) with no port uses `443` with TLS. A loopback-only Gateway behind Serve refuses connections on its own port. If a tailnet address is refused, use the `.ts.net` name without a port or scan a new code from `openclaw qr`.
+- IPv6 host fields accept `fd00::1` or `[fd00::1]`. Full Gateway URLs need brackets, for example `wss://[fd00::1]:18789`.
+
+## Proxies and Cloudflare Access
+
+### HTTP Basic proxy login
+
+For a Gateway behind an HTTPS reverse proxy that requires HTTP Basic login, open **Proxy login** during manual setup or setup-code review, confirm the HTTPS address, and enter the proxy username and password. Edit it later in the Gateway's connection details.
+
+- The login is stored in the Keychain, separate from Gateway credentials. iOS must trust the certificate.
+- The proxy must authenticate Basic and forward the separate Gateway authentication header. See [HTTP authentication behind a proxy](/gateway/config-gateway#http-authentication-behind-a-proxy).
+- To change the username, forget the Gateway and add it again. Changing the password keeps pairing.
+- **Convert existing Basic header** moves an existing `Authorization: Basic …` custom header into the dedicated login. Remove other Authorization headers first.
+- On an older Gateway, images, previews, and video uploads may fail unless you use [trusted-proxy identity forwarding](/gateway/trusted-proxy-auth). Update the Gateway.
+
+### Cloudflare Access sign-in
+
+When a Gateway URL or setup code reaches a Cloudflare Access challenge, tap **Connect**, sign in inside the app's browser, then tap **Done** and **Continue** to authorize the app. Normal pairing then continues. Existing service headers and WARP connections need no prompt.
+
+- The in-app browser has its own session; a Safari sign-in does not carry over. Access sign-in does not replace pairing.
+- If Access expires, connections pause until you sign in again. Pairing stays saved.
+- Signing out removes the Access grant for the host shown under **Access Host**.
+- The share extension and Apple Watch cannot use Access; send from the app.
+
+## Chat
+
+Select a session to chat by text or voice. Tap its title for **Dashboard**.
+
+- **Side Chat**: in a saved conversation on a supported Gateway, tap **… → Side Chat** to ask a separate question with the agent's current context. A folded iPhone Duo shows its own button when it fits. **Show context** displays it: after a compaction or reset, usually only kept and later messages. If the agent is busy, it ends at the last completed reply. Drag the sheet up to expand or down to return. Side chats use normal session permissions and stay in Sessions unless archived. Incognito stays in memory.
+- **Offline outbox**: unsent messages, new chats included, wait above the composer (hold to **Delete**). On reconnect, up to 50 per Gateway send in order. They expire after 48 hours. **Forget** and **Reset Onboarding** clear them.
+- **Not sent**: tap or hold a failed message for **Try Again**, **Edit**, or **Discard**. If a message expires or all attempts fail, its text can return to the empty field. Tap **Not sent** above the draft to resume typing at the end. Editing or sending clears the notice. **May not have sent** means retrying could send a duplicate.
+- **During replies**: Send follows the Gateway's [queue mode](/concepts/queue). Hold Send for **Steer Now** or **Queue Next**, or type `/steer`.
+- **Message actions**: hold for **Add Reaction**, **Copy Message**, **Select Text**, **Reply**, **Listen**, or **Rewind to Here**. **Listen** uses Gateway `tts.speak` with on-device fallback. Talk, push-to-talk, dictation and voice recording stop and disable playback.
+- **Reasoning and tools**: reasoning appears only with `/reasoning on` and **Settings → Chat → Show reasoning & tool activity** enabled. **Interrupted** marks a stopped reply. **Output truncated** means the session catalog supplied only part of an imported message.
+- **Link icons**: the Gateway fetches site icons, not the phone. Set `gateway.controlUi.automaticallyFetchFavicons` to `false` to keep the plain link icon.
+- **Code and diagrams**: tap a long code block or large `mermaid` diagram to open it. Diagrams zoom, and JSON has a tree view.
+
+### Attachments
+
+Hold the microphone and choose **Record Voice Note**. **Send** sends only audio; × discards it. Your draft stays intact. Recording has no time limit. Interruptions or leaving the app stop recording without sending. The note stays available.
+
+Add images via Photos, Camera, Files, paste, sharing, or drag screenshot previews into the composer. **+ → File** accepts audio/video, PDFs, text/code, CSV, JSON, Markdown, ZIP, and Office documents. Gateway limits:
+
+| Limit                                                        | Value                                                  |
+| ------------------------------------------------------------ | ------------------------------------------------------ |
+| Video and combined message (compatible HTTPS connection)     | 40 MB, or less if the operator set a smaller limit     |
+| Non-image files and combined budget (Gateway with no limits) | 19,464,192 bytes (decoded budget for a 25 MiB frame)   |
+| Processed images (Gateway with no limits)                    | 5 MB after resizing                                    |
+| Image source read                                            | 64 MiB                                                 |
+| Assistant documents                                          | 100 MB                                                 |
+| Downloaded media cache                                       | 128 MiB in `Library/Caches`, least recently used first |
+
+- Empty or unreadable files show **Could not attach**; oversized files show **Too large to send**.
+- Videos from Photos are sent as the original if they fit, otherwise compressed to 1080p, then 720p.
+- Reverse proxies must forward `PUT /api/chat/video-upload` under the Gateway's base path. If an upload fails, tap **Try again**.
+- **Settings → Storage → Clear** removes downloaded media only, not conversations, drafts, or queued messages.
+
+### Reactions
+
+Tap the reaction pill to toggle yours, or choose **Add Reaction** from the long-press menu. Controls follow operator scopes and session sharing. See [Reactions](/concepts/multi-user#reactions).
+
+## Sessions
+
+The sidebar lists up to 15 recent top-level chats plus pinned chats. Recent transcripts stay readable offline.
+
+Choose **All Sessions…** for **Active**, **Snoozed**, **Automations**, or **Archived**. Automation-created sessions appear only under **Automations** and in search. To archive the open chat after it stops, choose **Chat actions** (•••) → **Archive**.
+
+Long-press a session for these actions:
+
+- **Snooze**: **In 1 hour**, **In 3 hours**, **This evening** (18:00 local, only when more than one hour away), **Tomorrow** (09:00 next day), or **Next week** (next Monday at 09:00, omitted on Sundays). A session wakes at its deadline, on a real inbound message, when a run completes, or with **Wake session**. Protected main sessions and archived sessions cannot be snoozed. Snooze only hides a session; it never stops runs or automations.
+- **Color**: red, blue, green, yellow, purple, orange, pink, or cyan. **Default** clears it.
+
+Open **Automations** in the sidebar to create, edit, pause, run, or delete scheduled tasks for the selected agent. **Open in Dashboard** has advanced options such as delivery and event triggers.
+
+## Settings
+
+Open **Settings** in the sidebar. **Appearance**, **Voice & Talk**, **Permissions**, **Accessories**, and **Keep screen awake** work without a Dashboard connection.
+
+- **Appearance**: **System** (default), **Light**, or **Dark**.
+- **Notifications**: alerts, **Live Activities**, and [Agent finished](#agent-finished-alerts).
+- **Voice & Talk**: Voice Wake, Talk, background listening, and speakerphone. The Gateway's Talk configuration owns provider, voice, and speech language (`talk.speechLocale`).
+- **Accessories**: Apple Watch and ESP setup. **About** has **Diagnostics**.
+- **Advanced**: Dashboard settings for full-access (`operator.admin`) connections, including channels, skills, providers, and credentials.
+
+Tap the model in chat to adjust effort and speed. For accounts, choose **More** > **Provider sign in**.
+
+The sidebar opens these Gateway pages in the embedded Dashboard. They need a connected `operator.admin` session:
+
+| Sidebar destination | Dashboard path      |
+| ------------------- | ------------------- |
+| Activity            | `/activity`         |
+| Systems             | `/systems`          |
+| Workboard           | `/workboard`        |
+| Skill Workshop      | `/skills/workshop`  |
+| Instances           | `/settings/devices` |
+
+If Desktop, Terminal, or a Dashboard page stalls, wait or tap **Reload**. Plain-text and JSON errors show the HTTP status and a retry button. An upgrade banner means the Gateway doesn't support the iOS app.
+
+## Share extension
+
+The share extension shows **Sent** once the Gateway accepts the request. Rejected messages stay in the sheet with an error. Share text is limited to 20,000 characters. After an app upgrade, reconnect the app once so sharing keeps working.
+
+A paired node can attach PDF, plain text, Markdown, HTML, CSV, or JSON files to `agent.request`; sessions bound to a device folder accept images only. `agents.defaults.mediaMaxMb` and `gateway.http.endpoints.responses.files` set the limits. Errors are `unsupported_attachment_type` and `attachment_too_large`. The share extension does not offer documents yet.
+
+## Voice wake + talk mode
+
+- Voice Wake and Talk mode are under **Settings → Voice & Talk**; use the inline Talk control in Chat for realtime voice. Each device starts and stops its own Talk, even in a shared conversation. Voice Wake sends recognized commands to the active session.
+- OpenAI realtime Talk uses client-owned WebRTC when `talk.realtime.transport` is `webrtc`; an explicit `gateway-relay` configuration stays Gateway-owned. See [Talk mode](/nodes/talk).
+- Talk-capable iOS nodes support `talk.ptt.start`, `talk.ptt.stop`, `talk.ptt.cancel`, and `talk.ptt.once`. The Gateway allows these by default for trusted nodes. While a Gateway push-to-talk capture records, Chat shows the Talk bar with **Listening**, and its red end button cancels the capture.
+- iOS may suspend background audio; treat voice features as best-effort when the app is not active.
+
+### Start live voice with Siri or Shortcuts
+
+After you [pair and connect](/platforms/ios#quick-start-pair-+-connect), choose **Start Live Voice** in **Shortcuts → Apps → OpenClaw**, or ask Siri: **"Start live voice with OpenClaw"**. It opens the current chat and starts Talk with your [Talk mode configuration](/nodes/talk). Allow microphone access, unlock if asked, and keep OpenClaw in the foreground while Talk starts. You can also assign it to **Settings → Action Button → Shortcut** or **Add to Home Screen**.
 
 ## Apple Watch voice and chat
 
-The Watch companion supports one voice turn at a time: watchOS dictation
-produces text, the paired iPhone sends that text to Gateway chat, and the Watch
-reads the matching reply aloud with the system voice. It does not stream
-microphone audio, run a realtime Talk session, or run an agent on the Watch.
-The Watch Talk controls operate Talk on the paired iPhone.
+- **Talk to Claw** relays dictated text through the paired iPhone and reads replies aloud, one turn at a time.
+- **Talk on Watch** starts a realtime audio call from the Watch without the iPhone.
 
-Pair the Watch with the iPhone in Apple's Watch app, install OpenClaw from
-**Watch app -> My Watch -> Available Apps**, then open OpenClaw once on both
-devices. The companion uses the iPhone relay and does not need separate
-Gateway pairing.
+Pair the Watch with the iPhone in Apple's Watch app, install OpenClaw from **Watch app -> My Watch -> Available Apps**, then open OpenClaw once on both devices.
+
+### Talk to Claw with the iPhone
 
 1. Connect the iPhone to your Gateway and select the chat you want to use.
-2. On the Watch, open **Talk to Claw**, then tap the voice button beside
-   **Message OpenClaw**.
-3. Use the native input sheet to dictate and submit your message. Keep Chat
-   open on the Watch to hear the reply. The message pill also opens native
-   input, but does not request a spoken reply.
+2. On the Watch, open **Talk to Claw**, then tap the voice button beside **Message OpenClaw**.
+3. Dictate and submit. Keep Chat open on the Watch to hear the reply.
 
-The iPhone must remain available to relay messages. If its Gateway connection
-is asleep, Watch messages use the same bounded background reconnect as Watch
-quick replies, respecting the iPhone's auto-connect setting. A queued message
-is not confirmation that the Gateway has processed it; open OpenClaw on the
-iPhone if delivery stalls.
+The iPhone must stay available to relay messages, and both apps must be up to date. A **queued** label does not mean the Gateway processed the message. The spoken-reply wait expires after 90 seconds with **Spoken reply timed out. Check Chat on iPhone.**; the Gateway run continues. Messages expire 48 hours after submission.
 
-Only the reply belonging to the submitted turn is read aloud. Switching the
-Gateway or chat on iPhone retires the pending spoken reply and clears the old
-Watch preview. Leaving Watch Chat or backgrounding the app stops playback;
-a reply received while away can be read on return if its wait has not expired.
+If delivery stalls, open **Settings → Accessories → Apple Watch → Message Delivery** on iPhone. **Delivery uncertain** means the phone cannot tell whether a send arrived; check Chat before resending. **Needs review** and **Older copies to review** hold messages you can copy to Chat or discard.
 
-The spoken-reply wait expires after 90 seconds and shows **Spoken reply timed
-out. Check Chat on iPhone.**, including after reopening the Watch app. Cancelling
-that wait or stopping speech does **not** cancel the Gateway chat run or remove a queued message.
-If no reply is spoken, refresh Chat or check the conversation on iPhone before
-resending. Long runs and interrupted return delivery can still require this
-manual readback. Keep the Gateway updated for reliable reply attribution when
-messages are collected into a later run.
+### Standalone voice
 
-On multi-agent Gateways, use an agent-qualified session. The Watch relays the
-session key but not the iPhone's separate agent selection, so a shared `main`
-or `global` session can resolve to another owner or be rejected. Use iPhone
-Chat for those shared-session cases.
+Standalone voice needs Gateway-controlled WebRTC Talk, an iPhone connection with `operator.admin` for setup, and a secure Gateway URL the Watch can reach on its own (see [direct Watch node](#optional-direct-apple-watch-node) requirements).
 
-[Direct Watch node mode](/platforms/ios#optional-direct-apple-watch-node) does not remove the
-iPhone requirement for chat or voice. It only exposes the device and
-notification commands listed below. For continuous voice on a supported
-client, see [Talk mode](/nodes/talk).
+1. Configure realtime [Talk mode](/nodes/talk) with `webrtc` transport and a provider/authentication combination that supports `gateway-control-v1` and returns an ICE-lite answer with UDP candidates.
+2. On iPhone, open **Settings → Accessories → Apple Watch → Connect Apple Watch**.
+3. Open OpenClaw on the Watch before the setup code expires. Open **Talk on Watch** and wait for **Ready to talk**.
+4. Tap **Start**, allow microphone access, and keep OpenClaw on screen until it shows **Connected**.
+5. Use **Mute** or **Unmute** as needed, and tap **End** to finish.
 
-## Review command approvals
-
-An operator connection with `operator.admin`, or a paired
-`operator.approvals` connection explicitly targeted by the Gateway, can review
-pending exec requests on iPhone. The approval card shows the Gateway's
-sanitized command preview, warning, host context, expiry, and only the
-decisions offered by that request. The paired Apple Watch receives the same
-reviewer-safe prompt through the existing iPhone relay and offers the compact
-allow-once/deny decision subset. Direct Watch Gateway mode does not carry
-approval prompts.
-
-Approval state is shared with the Control UI and supported chat surfaces. The
-first committed answer wins. iPhone and Watch fetch the Gateway's canonical
-terminal record after another surface resolves the request, after a remote
-resolved notification, and whenever a resolve acknowledgement may have been
-lost. Actions stay unavailable until that readback confirms whether the
-request remains pending.
-
-Approval ownership is bound to the selected Gateway. Switching gateways cannot
-apply an old prompt to the replacement connection. Gateways that predate the
-unified approval methods fall back to the shipped exec-specific methods;
-retained terminal state and richer cross-surface results require an updated
-Gateway.
-
-## Answer agent questions
-
-Chat shows pending Gateway questions as native cards for operator connections
-with `operator.questions` (or `operator.admin`). Cards support single- and
-multi-select options, option descriptions, free-text **Other** answers, and an
-expiry countdown. Reconnects reload pending questions from the Gateway. A card
-locks when this device answers it, another surface answers it first, or the
-question expires or is cancelled.
+The Watch gets its own node credential and an operator credential with exactly `operator.read` and `operator.talk`. Audio is WebRTC with Opus over UDP between the Watch and provider; UDP must be reachable, with no TURN relay or TCP fallback. OpenAI calls have a 30-minute session limit, after which the Watch shows **Call unavailable**; tap **Try Again** to start a new call.
 
 ## Optional direct Apple Watch node
 
-Direct mode gives the watch its own signed node identity and Gateway connection.
-Supported node commands continue to work over watch Wi-Fi or cellular while
-OpenClaw is active, even when the paired iPhone is unavailable.
+Direct mode gives the Watch its own node identity and Gateway connection, so node commands work over Watch Wi-Fi or cellular while OpenClaw is active, even without the iPhone.
 
 Requirements:
 
-- The iPhone is connected to the Gateway with `operator.admin` scope.
-- The setup code advertises a `wss://` Gateway endpoint with a certificate trusted
-  by watchOS; the watch polls the corresponding `https://` origin. Plain HTTP and
-  self-signed or fingerprint-only trust are unsupported. See [Gateway-owned
-  pairing](/gateway/pairing) for endpoint configuration. Loopback, iPhone-only,
-  and tailnet-only routes are not independently reachable by the watch.
-- Cellular use requires a cellular-capable Apple Watch with active service.
-- OpenClaw is active on the watch. Apple does not allow ordinary watchOS apps to
-  keep generic WebSocket/TCP connections, so the direct node uses short HTTPS
-  polls and reconnects when the app returns to the foreground. See Apple's
-  [watchOS low-level networking guidance](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchOS).
+- The iPhone is connected with `operator.admin` scope.
+- The setup code advertises a `wss://` endpoint with a certificate trusted by watchOS; the Watch polls the matching `https://` origin. Plain HTTP and self-signed or fingerprint-only trust are unsupported. See [Gateway-owned pairing](/gateway/pairing). Loopback, iPhone-only, and tailnet-only routes do not work.
+- Cellular use requires a cellular Apple Watch with active service.
 
 Setup:
 
-1. On iPhone, open **Settings -> Apple Watch**.
-2. Tap **Enable Direct Gateway Connection**.
-3. Open OpenClaw on the watch before the short-lived setup code expires.
+1. On iPhone, open **Settings → Accessories → Apple Watch**.
+2. Tap **Connect Apple Watch**.
+3. Open OpenClaw on the Watch before the setup code expires.
 4. Verify the separate Apple Watch row with `openclaw nodes status`.
 
-The setup code contains a short-lived, node-only bootstrap credential; treat it
-like a password until it expires. It never contains the iPhone's saved Gateway
-password or token. After pairing, the watch stores its own device token and
-deletes the bootstrap credential. Direct mode covers only the commands below.
-Chat, Talk, approvals, and the existing `watch.*` notification flow remain
-iPhone-relay features and still require the paired iPhone.
-
-A `watch.notify` receipt reports Watch transport delivery or queuing, not
-completion of the best-effort iPhone notification mirror. Cancellation is
-checked before starting a new Watch transfer or phone mirror; it cannot recall
-work already handed to WatchConnectivity. Once the phone mirror is handed off,
-it proceeds independently of the invoke.
-
-Direct watchOS node commands:
+The setup code holds a short-lived credential; treat it like a password. Companion chat, approvals, and `watch.*` notifications stay on the iPhone relay.
 
 | Surface       | Commands                       | Notes                                                   |
 | ------------- | ------------------------------ | ------------------------------------------------------- |
 | Device        | `device.info`, `device.status` | Watch identity, battery, thermal, storage, and network. |
 | Notifications | `system.notify`                | While the app is active; requires watch permission.     |
 
+## Review command approvals
+
+An operator connection with `operator.admin`, or a paired `operator.approvals` connection targeted by the Gateway, can review pending exec requests on iPhone. The paired Watch gets allow-once and deny through the iPhone relay. Approval push alerts require `operator.approvals` and `operator.read`. The first answer from any surface wins.
+
+## Answer agent questions
+
+Chat shows pending Gateway questions as native cards for connections with `operator.questions` (or `operator.admin`). Cards support single- and multi-select options, free-text **Other** answers, and an expiry countdown. A card locks when answered here or elsewhere, or when it expires or is cancelled.
+
+## Agent finished alerts
+
+In **Settings → Notifications**, turn on **Allow Notifications**, then **Agent finished** (off by default). Replies to chats you started on that iPhone then alert you while you are away, with generic text only. If the Gateway has not confirmed the change, tap **Retry**. After a Gateway restart, reconnect the app to register again.
+
 ## Relay-backed push for official builds
 
-Official distributed iOS builds use an external push relay instead of publishing the raw APNs token to the gateway. Official App Store builds from the public release lane use the hosted relay at `https://ios-push-relay.openclaw.ai`; this base URL is hardcoded for App Store distribution and does not read any override.
+Official iOS builds send push through an external relay, so the Gateway never receives the raw APNs token and needs no relay token or APNs key. App Store builds use the hosted relay at `https://ios-push-relay.openclaw.ai`, which is hardcoded.
 
-Custom relay deployments require a deliberately separate iOS build/deployment path whose relay URL matches the gateway relay URL. The App Store release lane never accepts a custom relay URL. If you're using a custom relay build, set the matching gateway relay URL:
+Install the official app and pair it. It registers for push by itself. Use `push.test` to check it. Connecting to a different Gateway registers again.
 
-```json5
-{
-  gateway: {
-    push: {
-      apns: {
-        relay: {
-          baseUrl: "https://relay.example.com",
-        },
-      },
-    },
-  },
-}
-```
+After `410 Unregistered`, reopen the iOS app with notifications enabled. Until it restarts, the Gateway offers at most one automatic renewal for that pairing and account. Verify delivery on the phone with `push.test`; registration alone is not proof.
 
-How the flow works:
-
-- The iOS app registers with the relay using App Attest and a StoreKit app transaction JWS.
-- The relay returns an opaque relay handle plus a registration-scoped send grant.
-- The iOS app fetches the paired gateway identity (`gateway.identity.get`) and includes it in relay registration, so the relay-backed registration is delegated to that specific gateway.
-- The app forwards that relay-backed registration to the paired gateway with `push.apns.register`.
-- The gateway uses that stored relay handle for `push.test`, background wakes, and wake nudges.
-- If the app later connects to a different gateway or a build with a different relay base URL, it refreshes the relay registration instead of reusing the old binding.
-
-What the gateway does **not** need for this path: no deployment-wide relay token, no direct APNs key for official App Store relay-backed sends.
-
-Expected operator flow:
-
-1. Install the official iOS app.
-2. Optional: set `gateway.push.apns.relay.baseUrl` on the gateway only when using a deliberately separate custom relay build.
-3. Pair the app to the gateway and let it finish connecting.
-4. The app publishes `push.apns.register` once it has an APNs token, the operator session is connected, and relay registration succeeds.
-5. After that, `push.test`, reconnect wakes, and wake nudges can use the stored relay-backed registration.
-
-## Background alive beacons
-
-When iOS wakes the app for a silent push, background refresh, or significant-location event, the app attempts a short node reconnect and then calls `node.event` with `event: "node.presence.alive"`. The gateway records this as `lastSeenAtMs`/`lastSeenReason` on the paired node/device metadata only after the authenticated node device identity is known.
-
-The app treats a background wake as successfully recorded only when the gateway response includes `handled: true`. Older gateways may acknowledge `node.event` with `{ "ok": true }`; that response is compatible but does not count as a durable last-seen update.
-
-Compatibility note:
-
-- `OPENCLAW_APNS_RELAY_BASE_URL` still works as a temporary env override for the gateway (`gateway.push.apns.relay.baseUrl` is the config-first path).
-- The App Store release build's push mode hardcodes the hosted relay host and never reads a relay-URL override — the `OPENCLAW_PUSH_RELAY_BASE_URL` build-time env var only affects local/sandbox iOS build modes.
+Custom relays need a separate iOS build whose relay URL matches the Gateway's `gateway.push.apns.relay.baseUrl` (env override: `OPENCLAW_APNS_RELAY_BASE_URL`). See [relay-backed push setup](/gateway/configuration/common-tasks). The build-time variable `OPENCLAW_PUSH_RELAY_BASE_URL` affects only local and sandbox iOS builds.
 
 ## Authentication and trust flow
 
-The relay exists to enforce two constraints direct APNs-on-gateway cannot provide for official iOS builds:
+The relay accepts only genuine OpenClaw iOS builds from Apple, verified with App Attest and the App Store receipt. Each registration is tied to one Gateway, so another Gateway cannot push to your device. The relay holds the APNs credentials and raw token; your Gateway never stores them.
 
-- Only genuine OpenClaw iOS builds distributed through Apple can use the hosted relay.
-- A gateway can send relay-backed pushes only for iOS devices that paired with that specific gateway.
+## Push for local builds
 
-Hop by hop:
-
-1. `iOS app -> gateway`: the app pairs with the gateway through the normal Gateway auth flow, giving it an authenticated node session plus an authenticated operator session. The operator session calls `gateway.identity.get`.
-2. `iOS app -> relay`: the app calls the relay registration endpoints over HTTPS with App Attest proof plus a StoreKit app transaction JWS. The relay validates the bundle ID, App Attest proof, and Apple distribution proof, and requires the official/production distribution path — this is what blocks local Xcode/dev builds from using the hosted relay, since a local build cannot satisfy the official Apple distribution proof.
-3. `gateway identity delegation`: before relay registration, the app fetches the paired gateway identity from `gateway.identity.get` and includes it in the relay registration payload. The relay returns a relay handle and a registration-scoped send grant delegated to that gateway identity.
-4. `gateway -> relay`: the gateway stores the relay handle and send grant from `push.apns.register`. On `push.test`, reconnect wakes, and wake nudges, the gateway signs the send request with its own device identity; the relay verifies both the stored send grant and the gateway signature against the delegated gateway identity from registration. Another gateway cannot reuse that stored registration, even if it somehow obtains the handle.
-5. `relay -> APNs`: the relay owns the production APNs credentials and the raw APNs token for the official build. The gateway never stores the raw APNs token for relay-backed official builds; the relay sends the final push to APNs on behalf of the paired gateway.
-
-Why this design was created: to keep production APNs credentials out of user gateways, avoid storing raw official-build APNs tokens on the gateway, allow hosted relay usage only for official OpenClaw iOS builds, and prevent one gateway from sending wake pushes to iOS devices owned by a different gateway.
-
-Local/manual builds remain on direct APNs. If you are testing those builds without the relay, the gateway still needs direct APNs credentials:
+Local and manual builds use direct APNs, so the Gateway host needs APNs credentials:
 
 ```bash
 export OPENCLAW_APNS_TEAM_ID="TEAMID"
@@ -346,9 +307,7 @@ export OPENCLAW_APNS_KEY_ID="KEYID"
 export OPENCLAW_APNS_PRIVATE_KEY_P8="$(cat /path/to/AuthKey_KEYID.p8)"
 ```
 
-These are gateway-host runtime env vars, not Fastlane settings. `apps/ios/fastlane/.env` only stores App Store Connect auth such as `APP_STORE_CONNECT_KEY_ID` and `APP_STORE_CONNECT_ISSUER_ID`; it does not configure direct APNs delivery for local iOS builds.
-
-Recommended gateway-host storage, consistent with other provider credentials under `~/.openclaw/credentials/`:
+`apps/ios/fastlane/.env` is only for App Store Connect auth. To store the key on the Gateway host:
 
 ```bash
 mkdir -p ~/.openclaw/credentials/apns
@@ -360,54 +319,23 @@ export OPENCLAW_APNS_PRIVATE_KEY_PATH="$HOME/.openclaw/credentials/apns/AuthKey_
 
 Do not commit the `.p8` file or place it under the repo checkout.
 
-## Discovery paths
+## Background alive beacons
 
-### Bonjour (LAN)
+When a silent push, background refresh, or significant-location event wakes the app, it reconnects briefly and calls `node.event` with `event: "node.presence.alive"`. The Gateway records `lastSeenAtMs` and `lastSeenReason`. Queued chat messages get up to 8 seconds to send during a push or refresh wake.
 
-The iOS app browses `_openclaw-gw._tcp` on `local.` and, when configured, the same wide-area DNS-SD discovery domain. Same-LAN gateways appear automatically from `local.`; cross-network discovery can use the configured wide-area domain without changing the beacon type.
-
-### Tailnet (cross-network)
-
-If mDNS is blocked, use a unicast DNS-SD zone (choose a domain; example: `openclaw.internal.`) and Tailscale split DNS. See [Bonjour](/gateway/bonjour) for the CoreDNS example.
-
-### Manual host/port
-
-In Settings, enable **Manual Host** and enter the gateway host + port (default `18789`).
-
-## Multiple gateways
-
-The app keeps a registry of every gateway it has paired with, so you can switch between them without pairing again:
-
-- **Settings -> Gateway** shows a **Paired Gateways** list with the active gateway marked. Tap an entry to switch; the app tears down the current sessions and reconnects to the selected gateway. A quick-switch menu appears next to the connection row when more than one gateway is paired.
-- Credentials, TLS trust decisions, per-gateway preferences, and cached chat history are stored per gateway. Switching never mixes state between gateways, and push registration follows the active gateway.
-- Swipe a paired gateway (or use its context menu) to **Forget** it, which removes its credentials, device tokens, TLS pin, and cached chats.
-- Discovered gateways must be visible on the network to switch to them; manual gateways reconnect by saved host and port.
+Turning off Background App Refresh for OpenClaw stops refresh wakes, not push or location wakes.
 
 ## Computer Use relationship
 
-The iOS app is a mobile node surface, not a Codex Computer Use backend. Codex Computer Use and `cua-driver mcp` control a local macOS desktop through MCP tools; the iOS app exposes iPhone capabilities through OpenClaw node commands such as `camera.*`, `screen.*`, `location.*`, and `talk.*`.
-
-Agents can still operate the iOS app through OpenClaw by invoking node commands, but those calls go through the gateway node protocol and follow iOS foreground/background limits. Use [Codex Computer Use](/plugins/codex-computer-use) for local desktop control and this page for iOS node capabilities.
-
-## Voice wake + talk mode
-
-- Voice wake and talk mode are available in Settings.
-- Voice wake sends recognized commands to the active session and shows Gateway delivery failures in Settings; use talk mode for spoken assistant replies.
-- OpenAI realtime Talk uses client-owned WebRTC when `talk.realtime.transport` is `webrtc`; an explicit `gateway-relay` configuration remains Gateway-owned. See [Talk mode](/nodes/talk).
-- Talk-capable iOS nodes advertise the `talk` capability and can declare `talk.ptt.start`, `talk.ptt.stop`, `talk.ptt.cancel`, and `talk.ptt.once`; the Gateway allows those push-to-talk commands by default for trusted Talk-capable nodes.
-- iOS may suspend background audio; treat voice features as best-effort when the app is not active.
+The iOS app is a mobile node, not a Codex Computer Use backend. Agents use it through node commands such as `camera.*`, `screen.*`, `location.*`, and `talk.*`. Use [Codex Computer Use](/plugins/codex-computer-use) for desktop control.
 
 ## Common errors
 
 - `NODE_BACKGROUND_UNAVAILABLE`: bring the iOS app to the foreground (camera/screen commands require it).
 - Pairing prompt never appears: run `openclaw devices list` and approve manually.
-- `Gateway setup incomplete`: the Gateway did not provide both node and operator credentials. Generate a new iPhone setup code from **Devices -> Pair device** in the Control UI or `openclaw qr`, then scan it in **Settings -> Gateway**. Automatic reconnect stays paused until you retry setup; this is not a device-storage error.
-- Watch shows no iPhone state: confirm the iPhone reports `watchPaired: true`
-  and `watchAppInstalled: true` in `watch.status`. If pairing is false, pair the
-  Watch in Apple's Watch app. If installation is false, install the companion
-  from **My Watch -> Available Apps**. After either change, open OpenClaw on the
-  Watch once; immediate reachability still requires both apps to be running,
-  while queued updates can arrive later in the background.
+- `Gateway setup incomplete`: the Gateway did not provide both node and operator credentials. Generate a new setup code from **Devices -> Connect a device** in the Control UI or `openclaw qr`, then scan it in **Settings -> Gateway**. Automatic reconnect stays paused until you retry setup.
+- If setup cannot safely replace the Gateway's offline data, it stops before applying new credentials. Resolve the device-storage problem, then retry.
+- Watch shows no iPhone state: confirm the iPhone reports `watchPaired: true` and `watchAppInstalled: true` in `watch.status`. Pair the Watch in Apple's Watch app or install the companion from **My Watch -> Available Apps**, then open OpenClaw on the Watch once.
 - Reconnect fails after reinstall: the Keychain pairing token was cleared; re-pair the node.
 
 ## Related docs
@@ -415,3 +343,4 @@ Agents can still operate the iOS app through OpenClaw by invoking node commands,
 - [Pairing](/channels/pairing)
 - [Discovery](/gateway/discovery)
 - [Bonjour](/gateway/bonjour)
+- [Stable HTTPS URL](/gateway/stable-https-url) — give a loopback-only Gateway a stable, tailnet-only HTTPS URL with Tailscale Serve

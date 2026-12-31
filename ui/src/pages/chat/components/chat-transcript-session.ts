@@ -1,45 +1,75 @@
-// Render contract between the transcript projection and the per-session
-// virtualizer host owned by ChatTranscriptController.
-import type { TemplateResult } from "lit";
-import type { AssistantMessageExpansionState } from "../chat-thread.ts";
-import type { TranscriptAnnouncement } from "./chat-transcript-announcement.ts";
-import type { TranscriptRow } from "./chat-transcript-layout.ts";
+import type { JSX } from "@solidjs/web";
+import type { ApplicationContext } from "../../../app/context.ts";
+import type { PresentationValue } from "../../../lib/presentation.ts";
+import type { AssistantMessageExpansionState } from "../chat-message-recovery.ts";
+import type { ChatMessageEntryAnimations } from "./chat-message-entry.ts";
+import type {
+  TranscriptAnnouncement,
+  TranscriptAnnouncementState,
+} from "./chat-transcript-announcement.ts";
+import type {
+  ComposerActivityLayout,
+  TranscriptLayoutOwner,
+} from "./chat-transcript-layout-owner.ts";
+import type { TranscriptContent, TranscriptRow } from "./chat-transcript-layout.ts";
+import type { TranscriptMessageElements } from "./chat-transcript-message-elements.ts";
 
 export type TranscriptCallbacks = {
+  geometryEventTarget?: HTMLElement;
+  getComposerFloat?: () => HTMLElement | null;
+  getComposerActivityLayout?: () => ComposerActivityLayout | null;
   onViewportResize?: () => void;
-  onReaderScroll?: () => void;
+  deferInitialReveal?: () => boolean | void;
+  onReaderScroll?: (towardEnd?: boolean) => void;
+  onRequestStart?: () => void;
+  onRequestEnd?: () => void;
+  onNativeScroll?: (event: Event) => void;
+  canFollowEnd?: () => boolean;
 };
 
 export const CHAT_TRANSCRIPT_ESTIMATED_ROW_PX = 120;
-export const CHAT_TRANSCRIPT_OVERSCAN = 6;
-// Initial virtual rows can correct their estimates for several frames. Hold a
-// restored offset for ~200ms so those corrections cannot reapply the end anchor.
-export const CHAT_TRANSCRIPT_SCROLL_RESTORE_STABLE_FRAMES = 12;
-// A committed short transcript can legitimately remain at maxOffset=0. Give
-// initial measurement one second before treating that zero range as final.
-export const CHAT_TRANSCRIPT_ZERO_MAX_SETTLE_FRAMES = 60;
 
 export type TranscriptHeader = {
-  template: unknown;
-  /** Fixed pixel height; becomes the virtualizer's scrollMargin so row offsets stay exact. */
+  content: JSX.Element;
   height: number;
 };
 
+type TranscriptSearchProjection = { query: string; empty: boolean } | null;
+
+export type TranscriptProjectionSource = {
+  messages: readonly unknown[];
+  search: TranscriptSearchProjection;
+};
+
+export type TranscriptMessageTarget =
+  | string
+  | { messageKey: string; matchedKeys?: ReadonlySet<string> };
+
 export type ChatTranscriptSession = {
+  readonly layout: Pick<TranscriptLayoutOwner, "viewportResizePending" | "configureRows" | "ready">;
+  readonly entryAnimations: ChatMessageEntryAnimations;
+  readonly messageElements: TranscriptMessageElements;
+  readonly contentElement: HTMLDivElement | null;
   readonly expandedAssistantMessages: Map<string, AssistantMessageExpansionState>;
-  readonly liveAnnouncementText: string;
+  readonly liveAnnouncement: TranscriptAnnouncementState["current"];
+  readonly canFollowEnd: boolean;
   readonly scrollElementRef: (element?: Element) => void;
   render<T>(
     rows: readonly TranscriptRow<T>[],
-    renderRow: (row: TranscriptRow<T>) => unknown,
+    renderRow: (row: TranscriptRow<T>) => TranscriptContent,
     announcement: TranscriptAnnouncement | null,
     announce: boolean,
-    overlay?: unknown,
     header?: TranscriptHeader | null,
-  ): TemplateResult;
-  syncMessageRows(messageRowKeysById: ReadonlyMap<string, string>): void;
-  revealMessage(messageId: string): boolean;
-  setContentReady(ready: boolean): void;
+    presented?: PresentationValue,
+    applicationContext?: ApplicationContext,
+  ): HTMLDivElement;
+  syncMessageRows(
+    messageRowKeysById: ReadonlyMap<string, string>,
+    messageRowsByKey: ReadonlyMap<string, string>,
+    source?: TranscriptProjectionSource,
+  ): void;
+  activeMessageId(messageIds: readonly string[]): string | null;
+  revealMessage(target: TranscriptMessageTarget): boolean;
   handleFocusIn(event: FocusEvent): void;
   handleFocusOut(event: FocusEvent): void;
 };

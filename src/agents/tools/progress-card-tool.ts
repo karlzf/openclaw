@@ -3,37 +3,102 @@ import { Type } from "typebox";
 import {
   PROGRESS_CARD_MAX_STEPS,
   ProgressCardStepSchema,
+  ProgressCardStepStatusSchema,
   type ProgressCardPutResult,
+  type ProgressCardStepStatus,
 } from "../../../packages/gateway-protocol/src/index.js";
 import {
   normalizeProgressCardInput,
   ProgressCardInputError,
 } from "../../session-cards/progress-card-input.js";
+import { stringEnum } from "../schema/typebox.js";
+import { recordProgressCardWrite } from "../tool-source-reply-completion.js";
 import type { AnyAgentTool } from "./common.js";
-import { jsonResult, ToolInputError } from "./common.js";
-import { callInProcessGatewayTool, type InProcessGatewayCaller } from "./in-process-gateway.js";
+import { jsonResult, textResult, ToolInputError } from "./common.js";
+import { callInProcessGatewayTool } from "./in-process-gateway.js";
 
-const ProgressCardToolSchema = Type.Object(
+const PROGRESS_CARD_STEP_STATUSES: readonly ProgressCardStepStatus[] =
+  ProgressCardStepStatusSchema.anyOf.map((literal) => literal.const);
+
+const PROGRESS_CARD_STEP_STATUS_ALIASES = new Map<string, ProgressCardStepStatus>([
+  ["pending", "pending"],
+  ["todo", "pending"],
+  ["queued", "pending"],
+  ["not_started", "pending"],
+  ["not-started", "pending"],
+  ["in_progress", "in_progress"],
+  ["in-progress", "in_progress"],
+  ["in progress", "in_progress"],
+  ["running", "in_progress"],
+  ["active", "in_progress"],
+  ["completed", "completed"],
+  ["complete", "completed"],
+  ["done", "completed"],
+  ["finished", "completed"],
+]);
+
+function prepareProgressCardToolArguments(rawArgs: unknown): unknown {
+  const params = asOptionalObjectRecord(rawArgs);
+  if (!params || !Array.isArray(params.plan)) {
+    return rawArgs;
+  }
+  let changed = false;
+  const plan = params.plan.map((entry) => {
+    const record = asOptionalObjectRecord(entry);
+    if (!record || typeof record.status !== "string") {
+      return entry;
+    }
+    const normalized = PROGRESS_CARD_STEP_STATUS_ALIASES.get(record.status.trim().toLowerCase());
+    if (!normalized || normalized === record.status) {
+      return entry;
+    }
+    changed = true;
+    return { ...record, status: normalized };
+  });
+  return changed ? { ...params, plan } : rawArgs;
+}
+
+const ProgressCardToolStepSchema = Type.Object(
   {
-    markdown: Type.Optional(Type.String()),
-    plan: Type.Optional(Type.Array(ProgressCardStepSchema, { maxItems: PROGRESS_CARD_MAX_STEPS })),
+    ...ProgressCardStepSchema.properties,
+    status: stringEnum(PROGRESS_CARD_STEP_STATUSES),
   },
   { additionalProperties: false },
 );
 
+const ProgressCardToolSchema = Type.Object(
+  {
+    markdown: Type.Optional(Type.String()),
+    plan: Type.Optional(
+      Type.Array(ProgressCardToolStepSchema, { maxItems: PROGRESS_CARD_MAX_STEPS }),
+    ),
+  },
+  { additionalProperties: false },
+);
+
+const INVISIBLE_PROGRESS_CARD_NOTE =
+  "Progress cards are not visible in this chat surface; send a visible reply if the user needs an update.";
+
 type ProgressCardToolOptions = {
   agentSessionKey?: string;
-  callGateway?: InProcessGatewayCaller;
+  agentId?: string;
+  visibleInChat?: boolean;
+  onPlanSaved?: (unfinished: boolean) => void;
 };
 
 export function createProgressCardTool(options: ProgressCardToolOptions = {}): AnyAgentTool {
-  const gatewayCall = options.callGateway ?? callInProcessGatewayTool;
   return {
     name: "progress_card",
     label: "Progress Card",
-    description:
-      'Maintain this session\'s progress card: the single durable status surface shown next to the session in OpenClaw\'s UIs, for someone who is not reading the transcript. Keep it current on any task that takes more than a moment — it is how the user watches you work without scrolling. Each call replaces the whole card. Pick the representation that fits the work, using either or both parts: `markdown` — a compact note; tables for comparisons or metrics, a bold one-liner for simple state, or one <progress aria-label="CI · 4/6" value="4" max="6"></progress> bar for a long operation. Put a progress bar first and give it a short aria-label with its purpose and current/total values; the session hovercard pins it above the note and shows that label. Other raw HTML is stripped. Known URL? Link it. Don’t leave PRs or issues as bare IDs. And `plan` — an ordered step checklist (pending | in_progress | completed, at most one in_progress) for genuinely sequential work. The checklist is optional: omit it whenever a table, bar, or sentence says it better, and never repeat the same facts in both parts. Call with both parts empty to clear. Update on meaningful change — a step done, a blocker, results in — not every message. Max 8 KB markdown, 50 steps.',
+    description: [
+      "Replace this session's durable progress card. Create one for substantial work with at least two real sequential steps.",
+      "Keep remaining actionable steps in `plan` (`pending`|`in_progress`|`completed`), marking active ones `in_progress`. Use `markdown` for latest result, blocker, or next step.",
+      'Lead with a bar only for observed completed and total counts. Prefer work units over plan phases. Label the outcome, e.g. `<progress aria-label="PRs reviewed · 12/30" value="12" max="30"></progress>`. Use short status if counts are unknown. Other HTML is stripped. Link known URLs.',
+      "Keep working through verification. If a pause or blocker stops all work, omit `plan` and record the unfinished work, blocker, owner, and resume condition in Markdown.",
+      "Update on meaningful changes. Clear with both fields empty. Limits are 8 KB of Markdown and 50 steps.",
+    ].join(" "),
     parameters: ProgressCardToolSchema,
+    prepareArguments: prepareProgressCardToolArguments,
     execute: async (_toolCallId, rawArgs) => {
       const sessionKey = options.agentSessionKey?.trim();
       if (!sessionKey) {
@@ -52,18 +117,34 @@ export function createProgressCardTool(options: ProgressCardToolOptions = {}): A
         }
         throw error;
       }
-      const result = await gatewayCall<ProgressCardPutResult>("progressCard.put", {
+      const result = await callInProcessGatewayTool<ProgressCardPutResult>("progressCard.put", {
         sessionKey,
+        ...(options.agentId !== undefined ? { agentId: options.agentId } : {}),
         ...(input.markdown ? { markdown: input.markdown } : {}),
         ...(input.steps ? { plan: input.steps } : {}),
       });
       const completed =
         result.card?.steps?.filter((step) => step.status === "completed").length ?? 0;
       const total = result.card?.steps?.length ?? 0;
+      recordProgressCardWrite(result.card !== null);
+      options.onPlanSaved?.(completed < total);
+      const visibleInChat = options.visibleInChat !== false;
       const payload = {
         revision: result.card?.revision ?? null,
         steps: total > 0 ? { completed, total } : null,
+        ...(result.card && !visibleInChat ? { visibleInChat: false as const } : {}),
       };
+      if (result.card && !total) {
+        return textResult(
+          JSON.stringify({
+            ...payload,
+            next: `${
+              !visibleInChat ? `${INVISIBLE_PROGRESS_CARD_NOTE} ` : ""
+            }No checklist saved. If authorized steps can still advance, include them in plan with the status and continue. Leave paused or blocked work in markdown only.`,
+          }),
+          payload,
+        );
+      }
       const json = jsonResult(payload);
       return {
         ...json,
@@ -72,9 +153,9 @@ export function createProgressCardTool(options: ProgressCardToolOptions = {}): A
             type: "text",
             text: !result.card
               ? "Progress card cleared"
-              : total > 0
-                ? `Progress card updated (rev ${result.card.revision}, ${completed}/${total} done)`
-                : `Progress card updated (rev ${result.card.revision})`,
+              : !visibleInChat
+                ? `Progress card saved internally (rev ${result.card.revision}, ${completed}/${total} done). ${INVISIBLE_PROGRESS_CARD_NOTE}`
+                : `Progress card updated (rev ${result.card.revision}, ${completed}/${total} done)`,
           },
           ...json.content,
         ],

@@ -16,15 +16,21 @@ const labelerPath = path.join(repoRoot, ".github/labeler.yml");
 
 const extensionDirectories = [
   ...new Set(
-    execFileSync("git", ["ls-files", "--", "extensions"], {
-      cwd: repoRoot,
-      encoding: "utf8",
-    })
+    execFileSync(
+      "git",
+      [
+        "ls-files",
+        "--",
+        "extensions",
+        ":(exclude,glob)extensions/**/i18n/.i18n/*.meta.json",
+        ":(exclude,glob)extensions/**/i18n/.i18n/*.tm.jsonl",
+      ],
+      { cwd: repoRoot, encoding: "utf8" },
+    )
       .split("\n")
       .flatMap((file) => file.match(/^extensions\/([^/]+)\//)?.[1] ?? []),
   ),
 ].toSorted();
-const extensionDirectorySet = new Set(extensionDirectories);
 const labeler = parse(readFileSync(labelerPath, "utf8")) as Record<string, LabelerRule>;
 const extensionGlobDirectories = Object.values(labeler)
   .flat()
@@ -39,6 +45,10 @@ describe("labeler extension coverage", () => {
   });
 
   it("references only existing extension directories", () => {
-    expect(extensionGlobDirectories.filter((dir) => !extensionDirectorySet.has(dir))).toEqual([]);
+    expect(
+      extensionGlobDirectories.filter(
+        (glob) => !extensionDirectories.some((dir) => path.matchesGlob(dir, glob)),
+      ),
+    ).toEqual([]);
   });
 });

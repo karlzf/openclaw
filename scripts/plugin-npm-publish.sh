@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 
+if [[ ${OSTYPE:-} == darwin* && $BASH != /bin/bash ]] && ((BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3))); then
+  exec /bin/bash "$0" "$@"
+fi
+
 set -euo pipefail
 
 usage() {
@@ -59,7 +63,6 @@ fi
 cd "${tooling_root}"
 package_name="$(node -e 'const pkg = require(require("node:path").resolve(process.argv[1], "package.json")); console.log(pkg.name)' "${package_dir}")"
 package_version="$(node -e 'const pkg = require(require("node:path").resolve(process.argv[1], "package.json")); console.log(pkg.version)' "${package_dir}")"
-current_beta_version="$(npm view "${package_name}" dist-tags.beta 2>/dev/null || true)"
 log() {
   if [[ "${mode}" == "--pack" || "${mode}" == "--pack-dry-run" ]]; then
     printf '%s\n' "$*" >&2
@@ -68,7 +71,7 @@ log() {
   fi
 }
 publish_plan_output="$(
-  PACKAGE_VERSION="${package_version}" CURRENT_BETA_VERSION="${current_beta_version}" PUBLISH_MODE="${mode}" node --input-type=module <<'EOF'
+  PACKAGE_VERSION="${package_version}" PUBLISH_MODE="${mode}" node --input-type=module <<'EOF'
 import {
   resolveNpmDistTagMirrorAuth,
   resolveNpmPublishPlan,
@@ -77,7 +80,7 @@ import {
 
 const plan = resolveNpmPublishPlan(
   process.env.PACKAGE_VERSION ?? "",
-  process.env.CURRENT_BETA_VERSION,
+  undefined,
   process.env.OPENCLAW_PLUGIN_NPM_PUBLISH_TAG,
 );
 const auth = resolveNpmDistTagMirrorAuth({
@@ -101,8 +104,6 @@ publish_tag="$(printf '%s\n' "${publish_plan_output}" | sed -n '2p')"
 mirror_dist_tags_csv="$(printf '%s\n' "${publish_plan_output}" | sed -n '3p')"
 mirror_auth_source="$(printf '%s\n' "${publish_plan_output}" | sed -n '4p')"
 mirror_auth_requirement="$(printf '%s\n' "${publish_plan_output}" | sed -n '5p')"
-mirror_auth_source="${mirror_auth_source:-none}"
-mirror_auth_requirement="${mirror_auth_requirement:-optional}"
 publish_cmd=(npm publish --access public --tag "${publish_tag}")
 if [[ "${OPENCLAW_NPM_PUBLISH_PROVENANCE:-1}" != "0" && "${OPENCLAW_NPM_PUBLISH_PROVENANCE:-1}" != "false" ]]; then
   publish_cmd+=(--provenance)
@@ -112,7 +113,6 @@ log "Resolved package dir: ${package_dir}"
 log "Resolved repository root: ${repo_root}"
 log "Resolved package name: ${package_name}"
 log "Resolved package version: ${package_version}"
-log "Current beta dist-tag: ${current_beta_version:-<missing>}"
 log "Resolved release channel: ${release_channel}"
 log "Resolved publish tag: ${publish_tag}"
 log "Resolved mirror dist-tags: ${mirror_dist_tags_csv:-<none>}"
@@ -194,17 +194,8 @@ verify_release_tooling_identity() {
   node "${tooling_root}/scripts/release-tooling-identity.mjs" "${identity_args[@]}"
 }
 
-if [[ "${mode}" == "--pack" || "${mode}" == "--pack-dry-run" ]]; then
-  {
-    printf 'Publish command:'
-    printf ' %q' "${publish_cmd[@]}"
-    printf '\n'
-  } >&2
-else
-  printf 'Publish command:'
-  printf ' %q' "${publish_cmd[@]}"
-  printf '\n'
-fi
+printf -v publish_command ' %q' "${publish_cmd[@]}"
+log "Publish command:${publish_command}"
 
 if [[ "${mode}" == "--dry-run" ]]; then
   exit 0
@@ -234,7 +225,7 @@ fi
 
 (
   cleanup_files=()
-  trap 'rm -f "${cleanup_files[@]}"' EXIT
+  trap 'rm -f ${cleanup_files[@]+"${cleanup_files[@]}"}' EXIT
   run_with_manifest_overlay() {
     (
       cd "${repo_root}"

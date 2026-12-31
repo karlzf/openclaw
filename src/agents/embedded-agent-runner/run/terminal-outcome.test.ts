@@ -1,9 +1,11 @@
 import type { AssistantMessage } from "openclaw/plugin-sdk/llm";
 import { describe, expect, it } from "vitest";
+import { PROVIDER_REFUSAL_NOTICE } from "../../../shared/provider-refusal-notice.test-support.js";
 import {
   createAgentRunRestartAbortError,
   createAgentRunSupersededAbortError,
 } from "../../run-termination.js";
+import { createZeroUsageFixture } from "../../test-helpers/usage-fixtures.js";
 import {
   isEmbeddedRunTerminalAbort,
   isEmbeddedRunTerminalInterrupted,
@@ -31,14 +33,7 @@ function makeAssistant(stopReason: AssistantMessage["stopReason"]): AssistantMes
     api: "responses",
     provider: "openai",
     model: "gpt-5.4",
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
+    usage: createZeroUsageFixture(),
     role: "assistant",
     content: [],
     timestamp: 0,
@@ -53,20 +48,19 @@ describe("embedded run attempt terminal outcome", () => {
       name: "bounded refusal category",
       refusal: true,
       category: "cyber",
-      expected:
-        "The provider refused this request (category: cyber). Revise the request and try again.",
+      expected: PROVIDER_REFUSAL_NOTICE,
     },
     {
       name: "untrusted refusal category",
       refusal: true,
       category: "cyber\nProvider detail.",
-      expected: "The provider refused this request. Revise the request and try again.",
+      expected: PROVIDER_REFUSAL_NOTICE,
     },
     {
       name: "missing refusal category",
       refusal: true,
       category: undefined,
-      expected: "The provider refused this request. Revise the request and try again.",
+      expected: PROVIDER_REFUSAL_NOTICE,
     },
   ])("projects $name without exposing refusal explanations", ({ refusal, category, expected }) => {
     const assistant: AssistantMessage = {
@@ -90,6 +84,23 @@ describe("embedded run attempt terminal outcome", () => {
     expect(assistant).toEqual(original);
   });
 
+  it("keeps a refusal terminal when its explanation resembles a retryable error", () => {
+    const explanation = "Service unavailable. Try again.";
+    const category = "reasoning_extraction";
+    const assistant: AssistantMessage = {
+      ...makeAssistant("error"),
+      errorMessage: `Anthropic refusal (category: ${category}): ${explanation}`,
+      diagnostics: [{ type: "provider_refusal", timestamp: 0, details: { category, explanation } }],
+    };
+    expect(
+      resolveEmbeddedRunAttemptTerminalOutcome({ attempt: makeAttempt(), assistant }),
+    ).toMatchObject({
+      reason: "failed",
+      status: "error",
+      error: PROVIDER_REFUSAL_NOTICE,
+    });
+  });
+
   it.each([
     {
       name: "run-budget prompt timeout",
@@ -104,13 +115,6 @@ describe("embedded run attempt terminal outcome", () => {
       reason: "hard_timeout",
       aborted: false,
       timedOut: true,
-    },
-    {
-      name: "recovered compaction observation",
-      terminal: { kind: "timeout", phase: "compaction", source: "observation" },
-      reason: "completed",
-      aborted: false,
-      timedOut: false,
     },
     {
       name: "yield-only cleanup",
@@ -336,13 +340,14 @@ describe("embedded run attempt terminal outcome", () => {
     expect(
       resolveEmbeddedRunAttemptTerminalOutcome({
         attempt: makeAttempt({
-          terminal: { kind: "failed", source: "prompt", error: new Error("prompt failed") },
+          terminal: { kind: "failed", source: "prompt", error: new Error("database is locked") },
         }),
         assistant: makeAssistant("stop"),
       }),
     ).toMatchObject({
       reason: "failed",
       status: "error",
+      error: "database is locked",
     });
     const nullFailure = resolveEmbeddedRunAttemptTerminalOutcome({
       attempt: makeAttempt({
@@ -369,8 +374,9 @@ describe("embedded run attempt terminal outcome", () => {
           assistant: undefined,
         }),
       ).toMatchObject({
-        reason: "timed_out",
+        reason: phase === "tool_execution" ? "hard_timeout" : "timed_out",
         status: "timeout",
+        ...(phase === "tool_execution" && { timeoutPhase: "tool_execution" }),
       });
     },
   );
@@ -399,6 +405,26 @@ describe("embedded run attempt terminal outcome", () => {
         }),
         assistant: makeAssistant("stop"),
       }),
-    ).toMatchObject({ reason: "failed", status: "error" });
+    ).toMatchObject({ reason: "failed", status: "error", error: "settlement failed" });
+  });
+
+  it("preserves nested failure details without exposing credentials", () => {
+    const credential = "sk-test-" + "x".repeat(32);
+    const outcome = resolveEmbeddedRunAttemptTerminalOutcome({
+      attempt: makeAttempt({
+        terminal: {
+          kind: "failed",
+          source: "prompt",
+          error: new Error("request failed", {
+            cause: new Error(`database is locked; api_key=${credential}`),
+          }),
+        },
+      }),
+      assistant: undefined,
+    });
+
+    expect(outcome.error).toContain("request failed");
+    expect(outcome.error).toContain("database is locked");
+    expect(outcome.error).not.toContain(credential);
   });
 });

@@ -1,48 +1,36 @@
-/* @vitest-environment jsdom */
-
-import { IDBFactory } from "fake-indexeddb";
-import type { ReactiveController, ReactiveControllerHost } from "lit";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../../../../test/helpers/promise.js";
-import type { GatewayBrowserClient } from "../../api/gateway.ts";
-import type { GatewaySessionRow } from "../../api/types.ts";
-import type { ApplicationContext } from "../../app/context.ts";
+import { createTestGatewayClient } from "../../test-helpers/gateway-client.ts";
+import { untimedMessage } from "./chat-thread-fixtures.test-support.ts";
 import { MAX_CACHED_CHAT_SESSIONS } from "./session-cache.ts";
 import {
   appendChatMessageToCache,
   cacheChatSessionSnapshot,
-  observeChatCache,
+  clearChatMessagesFromCache,
   readChatSessionSnapshot,
   type ChatMessageCache,
   type ChatSessionSnapshot,
 } from "./session-message-cache.ts";
-import { installSessionPrefetch } from "./session-prefetch.ts";
+import {
+  createSessionPrefetchFixture,
+  prefetchState,
+  prefetchHistoryRequest as historyRequest,
+  advanceSessionPrefetch as advancePrefetch,
+  PREFETCH_TEST_NOW as NOW,
+  prefetchSnapshotHost as snapshotHost,
+  prefetchSessionRow as row,
+  prefetchHistoryResult as historyResult,
+  prefetchSessionKeyFromCall as sessionKeyFromCall,
+  settleSessionPrefetch as settlePromises,
+  type SessionPrefetchUpdate,
+} from "./session-prefetch.test-support.ts";
 import { clearStoredChatSnapshots } from "./session-snapshot-invalidation.ts";
+import { resolveChatSnapshotKey } from "./session-snapshot-key.ts";
 import { SessionSnapshotStore } from "./session-snapshot-store.ts";
+/* @vitest-environment jsdom */
+import { writeSnapshotFixture } from "./session-snapshot.test-support.ts";
 
-const NOW = 1_000_000;
-const snapshotHost = { assistantAgentId: "main", agentsList: null, hello: null };
-
-type SessionPrefetchUpdate = {
-  client: GatewayBrowserClient | null;
-  listRevision: number;
-  openSessionKeys: readonly string[];
-  rows: readonly GatewaySessionRow[] | null;
-};
-
-function row(
-  key: string,
-  activityAt: number | undefined,
-  updatedAt = activityAt ?? 0,
-): GatewaySessionRow {
-  return {
-    key,
-    kind: "direct",
-    updatedAt,
-    ...(activityAt === undefined ? {} : { lastActivityAt: activityAt }),
-  };
-}
-
+const cacheKey = (sessionKey: string) => resolveChatSnapshotKey(snapshotHost, { sessionKey });
 function historySnapshot(message: string, sessionId = `session-${message}`): ChatSessionSnapshot {
   return {
     messages: [{ role: "assistant", content: message }],
@@ -51,292 +39,312 @@ function historySnapshot(message: string, sessionId = `session-${message}`): Cha
   };
 }
 
-function historyResult(sessionKey: string) {
-  return {
-    completeSnapshot: true,
-    messages: [{ role: "assistant", content: sessionKey }],
-    sessionId: `id:${sessionKey}`,
-  };
-}
-
-function sessionKeyFromCall(call: unknown[]): string {
-  return (call[1] as { sessionKey: string }).sessionKey;
-}
-
-async function settlePromises(): Promise<void> {
-  for (let index = 0; index < 60; index += 1) {
-    await new Promise<void>((resolve) => {
-      setImmediate(resolve);
-    });
-    await Promise.resolve();
-  }
-}
-
-describe("recent session prefetch", () => {
-  let visibility: DocumentVisibilityState;
+describe("saved chat refresh", () => {
+  let fixture: ReturnType<typeof createSessionPrefetchFixture>;
   let cache: ChatMessageCache;
   let store: SessionSnapshotStore;
-  let controller: ReactiveController;
-  let host: HTMLElement & ReactiveControllerHost;
-  let current: SessionPrefetchUpdate;
-  let context: ApplicationContext;
-  let originalVisibility: PropertyDescriptor | undefined;
-  let originalLocks: PropertyDescriptor | undefined;
-  let originalRequestIdleCallback: PropertyDescriptor | undefined;
-  let originalCancelIdleCallback: PropertyDescriptor | undefined;
+  let host: ReturnType<typeof createSessionPrefetchFixture>["host"];
+  let updatePrefetch: ReturnType<typeof createSessionPrefetchFixture>["updatePrefetch"];
 
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    vi.setSystemTime(NOW);
-    vi.stubGlobal("indexedDB", new IDBFactory());
-    visibility = "visible";
-    originalVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => visibility,
+    fixture = createSessionPrefetchFixture();
+    ({ cache, store, host, updatePrefetch } = fixture);
+  });
+  afterEach(async () => fixture.dispose());
+
+  it("preserves prepared quiet activity in the prefetched snapshot", async () => {
+    const sessionKey = "agent:main:quiet-activity";
+    const result = {
+      role: "toolResult",
+      toolCallId: "wait",
+      toolName: "sessions_yield",
+      content: [{ type: "text", text: "Waiting finished" }],
+      __openclaw: { id: "wait-result", seq: 3 },
+    };
+    const request = async () => ({
+      ...historyResult(sessionKey),
+      messages: [result],
+      activity: [{ messageId: "wait-result", items: [] }],
     });
-    originalLocks = Object.getOwnPropertyDescriptor(navigator, "locks");
-    originalRequestIdleCallback = Object.getOwnPropertyDescriptor(window, "requestIdleCallback");
-    originalCancelIdleCallback = Object.getOwnPropertyDescriptor(window, "cancelIdleCallback");
-    Object.defineProperty(window, "requestIdleCallback", {
-      configurable: true,
-      value: (callback: IdleRequestCallback) =>
-        window.setTimeout(() => callback({ didTimeout: false, timeRemaining: () => 50 }), 0),
-    });
-    Object.defineProperty(window, "cancelIdleCallback", {
-      configurable: true,
-      value: (handle: number) => window.clearTimeout(handle),
-    });
-    Object.defineProperty(navigator, "locks", { configurable: true, value: undefined });
-    cache = new Map();
-    store = new SessionSnapshotStore(cache);
-    store.connect();
-    observeChatCache(cache, store);
-    current = { client: null, listRevision: 0, openSessionKeys: [], rows: null };
-    const gatewayListeners = new Set<() => void>();
-    context = {
-      agents: { state: { agentsList: null } },
-      gateway: {
-        get snapshot() {
-          return {
-            assistantAgentId: "main",
-            client: current.client,
-            hello: null,
-            phase: current.client ? ("connected" as const) : ("stopped" as const),
-          };
-        },
-        subscribe: (listener: () => void) => {
-          gatewayListeners.add(listener);
-          return () => gatewayListeners.delete(listener);
-        },
-      },
-      sessions: {
-        subscribe: () => () => undefined,
-        get canonicalListRevision() {
-          return current.listRevision;
-        },
-        get state() {
-          return { result: current.rows ? { sessions: current.rows } : null };
-        },
-      },
-    } as unknown as ApplicationContext;
-    host = Object.assign(document.createElement("div"), {
-      addController: (_controller: ReactiveController) => undefined,
-      removeController: (_controller: ReactiveController) => undefined,
-      requestUpdate: () => undefined,
-      updateComplete: Promise.resolve(true),
-    });
-    controller = installSessionPrefetch(host, cache, store, () => context);
-    controller.hostConnected?.();
+    updatePrefetch(prefetchState(request, [row(sessionKey, NOW - 1)]));
+    await advancePrefetch();
+
+    expect(readChatSessionSnapshot(cache, snapshotHost, { sessionKey })?.messages).toEqual([
+      { ...result, activity: [] },
+    ]);
+    expect(result).not.toHaveProperty("activity");
   });
 
-  afterEach(async () => {
-    controller.hostDisconnected?.();
-    await store.flush();
-    store.disconnect();
-    await store.whenIdle();
-    await clearStoredChatSnapshots();
-    if (originalVisibility) {
-      Object.defineProperty(document, "visibilityState", originalVisibility);
-    } else {
-      Reflect.deleteProperty(document, "visibilityState");
-    }
-    if (originalLocks) {
-      Object.defineProperty(navigator, "locks", originalLocks);
-    } else {
-      Reflect.deleteProperty(navigator, "locks");
-    }
-    if (originalRequestIdleCallback) {
-      Object.defineProperty(window, "requestIdleCallback", originalRequestIdleCallback);
-    } else {
-      Reflect.deleteProperty(window, "requestIdleCallback");
-    }
-    if (originalCancelIdleCallback) {
-      Object.defineProperty(window, "cancelIdleCallback", originalCancelIdleCallback);
-    } else {
-      Reflect.deleteProperty(window, "cancelIdleCallback");
-    }
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-  });
-
-  function updatePrefetch(update: SessionPrefetchUpdate): void {
-    current = update;
-    host.replaceChildren(
-      ...update.openSessionKeys.map((sessionKey) =>
-        Object.assign(document.createElement("openclaw-chat-pane"), { sessionKey }),
-      ),
-    );
-    controller.hostUpdated?.();
-  }
-
-  it("does not repopulate a removed session from an in-flight prefetch before the next list revision", async () => {
-    const key = "agent:main:deleted";
+  it("keeps an unchanged refresh while another session becomes active", async () => {
+    const key = "agent:main:report";
+    const otherKey = "agent:main:active";
+    const queuedKey = "agent:main:queued";
     const response = createDeferred<ReturnType<typeof historyResult>>();
     const request = vi.fn(() => response.promise);
-    const snapshot = {
-      client: { request } as unknown as GatewayBrowserClient,
-      listRevision: 1,
-      openSessionKeys: [],
-      rows: [row(key, NOW - 1)],
-    };
+    const unchanged = { ...row(key, NOW - 1), sessionId: `id:${key}` };
+    const other = { ...row(otherKey, NOW), hasActiveRun: true };
+    const queued = row(queuedKey, NOW - 2);
+    const snapshot = prefetchState(request, [unchanged, queued, other], {
+      openSessionKeys: [otherKey],
+    });
     updatePrefetch(snapshot);
-    await vi.advanceTimersByTimeAsync(300);
-    await settlePromises();
+    await advancePrefetch();
     expect(request).toHaveBeenCalledOnce();
-    updatePrefetch({ ...snapshot, rows: [] });
+
+    updatePrefetch({
+      ...snapshot,
+      rows: [{ ...unchanged }, { ...queued, hasActiveRun: true }, { ...other, updatedAt: NOW + 1 }],
+    });
     response.resolve(historyResult(key));
     await settlePromises();
-    expect(readChatSessionSnapshot(cache, snapshotHost, { sessionKey: key })).toBeNull();
+    expect(readChatSessionSnapshot(cache, snapshotHost, { sessionKey: key })?.messages).toEqual(
+      historyResult(key).messages,
+    );
+    expect(readChatSessionSnapshot(cache, snapshotHost, { sessionKey: queuedKey })).toBeNull();
     await store.flush();
-    expect(await store.read(key)).toBeNull();
+    expect((await store.read(cacheKey(key)))?.messages).toEqual(historyResult(key).messages);
+    await advancePrefetch(31_000);
+    expect(request).toHaveBeenCalledOnce();
   });
 
-  it("quickly warms five eligible sessions together without reopening fresh or active history", async () => {
-    store.write("agent:main:fresh", historySnapshot("fresh"));
-    await store.flush();
-    const open = vi.spyOn(indexedDB, "open");
-    const pending: Array<{
-      resolve: (value: ReturnType<typeof historyResult>) => void;
-      sessionKey: string;
-    }> = [];
-    const request = vi.fn((_method: string, params: unknown) => {
-      const sessionKey = (params as { sessionKey: string }).sessionKey;
-      return new Promise<ReturnType<typeof historyResult>>((resolve) => {
-        pending.push({ resolve, sessionKey });
+  it.each([
+    "session removal before a list revision",
+    "session replacement on a new revision",
+    "client replacement",
+    "same-client reconnect",
+    "session invalidation",
+    "profile cache clear",
+    "newer pane snapshot",
+  ] as const)("rejects a held prefetch after %s", async (change) => {
+    const key = "agent:main:owned";
+    const response = createDeferred<ReturnType<typeof historyResult>>();
+    const request = vi.fn(() => response.promise);
+    const original =
+      change === "session replacement on a new revision"
+        ? { ...row(key, NOW - 1), sessionId: "original" }
+        : row(key, NOW - 1);
+    const snapshot = prefetchState(request, [original]);
+    updatePrefetch(snapshot);
+    await advancePrefetch();
+    expect(request).toHaveBeenCalledOnce();
+
+    let expected: ChatSessionSnapshot | null = null;
+    if (change === "session removal before a list revision") {
+      updatePrefetch({ ...snapshot, rows: [] });
+    } else if (change === "session replacement on a new revision") {
+      updatePrefetch({
+        ...snapshot,
+        rows: [{ ...original, sessionId: "replacement" }],
       });
-    });
-    const locksRequest = vi.fn(
-      async (
-        _name: string,
-        _options: LockOptions,
-        callback: (lock: Lock | null) => Promise<void>,
-      ) => await callback({ name: "openclaw-chat-prefetch", mode: "exclusive" } as Lock),
-    );
-    Object.defineProperty(navigator, "locks", {
-      configurable: true,
-      value: { request: locksRequest },
-    });
-    const rows = [
-      row("agent:main:eligible-6", NOW - 8),
-      row("agent:main:eligible-3", NOW - 5, NOW + 500),
-      row("agent:main:main", NOW - 1),
-      row("agent:main:eligible-1", NOW - 3),
-      row("agent:main:fresh", NOW - 2),
-      row("agent:main:eligible-5", NOW - 7),
-      row("agent:main:eligible-2", undefined, NOW - 4),
-      row("agent:main:eligible-4", NOW - 6),
-    ];
-    const state: SessionPrefetchUpdate = {
-      client: { request } as unknown as GatewayBrowserClient,
-      listRevision: 1,
-      openSessionKeys: ["main"],
-      rows,
-    };
-
-    updatePrefetch(state);
-    expect(request).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(300);
-    await settlePromises();
-    expect(request).toHaveBeenCalledTimes(5);
-
-    for (let index = 0; index < 5; index += 1) {
-      const pendingRequest = pending[index];
-      if (!pendingRequest) {
-        throw new Error(`missing pending history request ${index}`);
-      }
-      pendingRequest.resolve(historyResult(pendingRequest.sessionKey));
+    } else if (change === "client replacement") {
+      updatePrefetch({ ...snapshot, client: createTestGatewayClient(request) });
+    } else if (change === "same-client reconnect") {
+      updatePrefetch({ ...snapshot, client: null });
+      updatePrefetch(snapshot);
+    } else if (change === "session invalidation") {
+      clearChatMessagesFromCache(cache, snapshotHost, { sessionKey: key });
+    } else if (change === "profile cache clear") {
+      await clearStoredChatSnapshots();
+    } else {
+      expected = historySnapshot("Newer pane history");
+      cacheChatSessionSnapshot(cache, snapshotHost, { sessionKey: key }, expected);
     }
+    response.resolve(historyResult(key));
     await settlePromises();
-
-    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual([
-      "agent:main:eligible-1",
-      "agent:main:eligible-2",
-      "agent:main:eligible-3",
-      "agent:main:eligible-4",
-      "agent:main:eligible-5",
-    ]);
-    expect(request.mock.calls.every((call) => (call[1] as { limit: number }).limit === 800)).toBe(
-      true,
-    );
-    expect(locksRequest).toHaveBeenCalledWith(
-      "openclaw-chat-prefetch",
-      { ifAvailable: true },
-      expect.any(Function),
-    );
-    expect(
-      readChatSessionSnapshot(cache, snapshotHost, { sessionKey: "agent:main:eligible-5" }),
-    ).toEqual({
-      messages: [{ role: "assistant", content: "agent:main:eligible-5" }],
-      pagination: { hasMore: false, completeSnapshot: true },
-      sessionId: "id:agent:main:eligible-5",
-    });
-    expect(
-      request.mock.calls.some((call) => sessionKeyFromCall(call) === "agent:main:eligible-6"),
-    ).toBe(false);
-    expect(open).toHaveBeenCalledOnce();
-
+    expect(readChatSessionSnapshot(cache, snapshotHost, { sessionKey: key })).toEqual(expected);
     await store.flush();
-    open.mockClear();
-    updatePrefetch({ ...state, listRevision: 2 });
-    await vi.advanceTimersByTimeAsync(2_000);
-    await settlePromises();
-    expect(open).not.toHaveBeenCalled();
+    expect(await store.read(cacheKey(key))).toEqual(expected);
   });
 
-  it("keeps repeated roster refreshes within the bounded recent-session snapshot window", async () => {
-    const request = vi.fn(async (_method: string, params: unknown) =>
-      historyResult((params as { sessionKey: string }).sessionKey),
-    );
-    const client = { request } as unknown as GatewayBrowserClient;
-    const rows = Array.from({ length: 25 }, (_, index) =>
-      row(`agent:main:recent-${index}`, NOW - index - 1),
-    );
-
-    for (let listRevision = 1; listRevision <= 5; listRevision += 1) {
-      updatePrefetch({ client, listRevision, openSessionKeys: [], rows });
-      await vi.advanceTimersByTimeAsync(1_000);
-      await settlePromises();
+  it.each([false, true])(
+    "hydrates persisted history and fences its cursor-reset reread (clear during reread: %s)",
+    async (clearDuringReread) => {
+      const key = "agent:main:persisted";
+      cacheChatSessionSnapshot(
+        cache,
+        snapshotHost,
+        { sessionKey: key },
+        {
+          ...historySnapshot("Stored history"),
+          deltaCursor: "stored-cursor",
+        },
+      );
       await store.flush();
-    }
+      cache.clear();
+      const page = createDeferred<ReturnType<typeof historyResult>>();
+      const request = vi.fn(async (_method: string, params: unknown) =>
+        (params as { cursor?: string }).cursor
+          ? { kind: "reset", reason: "stale-cursor" }
+          : page.promise,
+      );
+      updatePrefetch(prefetchState(request, [row(key, NOW + 1)]));
+      await advancePrefetch();
+      expect(
+        request.mock.calls.map(([, params]) => (params as { cursor?: string }).cursor),
+      ).toEqual(["stored-cursor", undefined]);
+      if (clearDuringReread) {
+        await clearStoredChatSnapshots();
+      }
+      page.resolve(historyResult(key));
+      await settlePromises();
+      const snapshot = readChatSessionSnapshot(cache, snapshotHost, { sessionKey: key });
+      expect(snapshot?.messages ?? null).toEqual(
+        clearDuringReread ? null : historyResult(key).messages,
+      );
+      await store.flush();
+      expect(await store.read(cacheKey(key))).toEqual(snapshot);
+    },
+  );
 
-    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual(
-      rows.slice(0, 20).map(({ key }) => key),
-    );
-    expect(store.readSavedAt("agent:main:recent-0")).not.toBeNull();
-    expect(store.readSavedAt("agent:main:recent-19")).not.toBeNull();
+  it("refreshes recent chats one at a time, once per finished turn", async () => {
+    const keys = ["agent:main:newest", "agent:main:older"] as const;
+    const first = createDeferred<ReturnType<typeof historyResult>>();
+    const request = historyRequest().mockReturnValueOnce(first.promise);
+    const rows = [
+      row(keys[1], NOW - 1),
+      row(keys[0], NOW),
+      { ...row("agent:main:running", NOW), hasActiveRun: true },
+      { ...row("agent:main:archived", NOW), archived: true },
+      row("agent:main:dashboard:incognito-private", NOW),
+      { ...row("agent:main:marked-private", NOW), incognito: true as const },
+    ];
+    const state = prefetchState(request, rows);
+    updatePrefetch(state);
+    await advancePrefetch(10_000);
+    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual([keys[0]]);
 
-    updatePrefetch({ client, listRevision: 6, openSessionKeys: [], rows });
-    await vi.advanceTimersByTimeAsync(31_000);
+    first.resolve(historyResult(keys[0]));
     await settlePromises();
-    await store.flush();
+    await advancePrefetch(10_000);
+    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual(keys);
 
-    expect(request).toHaveBeenCalledTimes(20);
-    expect(store.readSavedAt("agent:main:recent-0")).not.toBeNull();
+    updatePrefetch({ ...state, rows: rows.map((entry) => ({ ...entry })) });
+    await advancePrefetch(10_000);
+    expect(request).toHaveBeenCalledTimes(2);
+
+    updatePrefetch({ ...state, rows: [row("agent:main:running", NOW + 1), ...rows.slice(0, 2)] });
+    await advancePrefetch(10_000);
+    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual([...keys, "agent:main:running"]);
   });
 
-  it("reserves snapshot capacity for presented panes while warming recent background sessions", async () => {
+  it("limits refreshes to the 20 most recent chats, open ones included", async () => {
+    const request = historyRequest();
+    const rows = Array.from({ length: 25 }, (_, index) =>
+      row(`agent:main:recent-${index}`, NOW - index),
+    );
+    updatePrefetch(prefetchState(request, rows));
+    const refreshed = rows.slice(0, 19).map(({ key }) => key);
+    for (const key of refreshed) {
+      await advancePrefetch();
+      expect(request.mock.calls.map(sessionKeyFromCall).at(-1)).toBe(key);
+    }
+    await advancePrefetch();
+    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual(refreshed);
+  });
+
+  it.each(["presented alias", "fresh snapshot", "full presented cache"])(
+    "does not refresh a chat covered by %s",
+    async (owner) => {
+      const sessionKey = "agent:main:main";
+      const request = historyRequest();
+      if (owner === "fresh snapshot") {
+        const sessionInfo = row(sessionKey, NOW - 1);
+        writeSnapshotFixture(store, cacheKey(sessionKey), {
+          ...historySnapshot("fresh"),
+          historyState: { stateRevision: {}, sessionInfo },
+        });
+        await store.flush();
+      }
+      updatePrefetch(
+        prefetchState(request, [row(sessionKey, NOW - 1)], {
+          openSessionKeys:
+            owner === "presented alias"
+              ? ["main"]
+              : owner === "full presented cache"
+                ? Array.from(
+                    { length: MAX_CACHED_CHAT_SESSIONS },
+                    (_, index) => `agent:main:presented-${index}`,
+                  )
+                : ["agent:main:foreground"],
+        }),
+      );
+      await advancePrefetch();
+
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
+
+  it("gives way when a presented transcript starts loading", async () => {
+    const response = createDeferred<ReturnType<typeof historyResult>>();
+    const request = historyRequest().mockReturnValueOnce(response.promise);
+    const state = prefetchState(
+      request,
+      [
+        row("agent:main:main", NOW - 1),
+        row("agent:main:recent-1", NOW - 2),
+        row("agent:main:recent-2", NOW - 3),
+      ],
+      { openSessionKeys: ["agent:main:main"] },
+    );
+    updatePrefetch(state);
+    await advancePrefetch();
+    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual(["agent:main:recent-1"]);
+
+    updatePrefetch({ ...state, loadingSessionKeys: ["agent:main:main"] });
+    response.resolve(historyResult("agent:main:recent-1"));
+    await settlePromises();
+    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual(["agent:main:recent-1"]);
+
+    updatePrefetch({ ...state, loadingSessionKeys: [] });
+    host.dispatchEvent(
+      new CustomEvent("openclaw-chat-transcript-loading-changed", { bubbles: true }),
+    );
+    await advancePrefetch();
+    await advancePrefetch();
+    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual([
+      "agent:main:recent-1",
+      "agent:main:recent-1",
+      "agent:main:recent-2",
+    ]);
+  });
+
+  it("rechecks readiness after the persisted snapshot read before requesting history", async () => {
+    const sessionKey = "agent:main:stored";
+    const stored = historySnapshot("stored", "session-stored");
+    writeSnapshotFixture(store, cacheKey(sessionKey), stored);
+    await store.flush();
+    cache.clear();
+    const read = createDeferred<ChatSessionSnapshot | null>();
+    const readSpy = vi.spyOn(store, "read").mockReturnValueOnce(read.promise);
+    const request = historyRequest();
+    const state: SessionPrefetchUpdate = prefetchState(
+      request,
+      [row("agent:main:main", NOW - 1), row(sessionKey, NOW + 1)],
+      { openSessionKeys: ["agent:main:main"] },
+    );
+    updatePrefetch(state);
+    await advancePrefetch();
+    expect(readSpy).toHaveBeenCalledWith(cacheKey(sessionKey));
+    expect(request).not.toHaveBeenCalled();
+
+    const pane = host.firstElementChild as HTMLElement & { transcriptLoading: boolean };
+    pane.transcriptLoading = true;
+    pane.dispatchEvent(
+      new CustomEvent("openclaw-chat-transcript-loading-changed", { bubbles: true }),
+    );
+    read.resolve(stored);
+    await settlePromises();
+    expect(request).not.toHaveBeenCalled();
+
+    pane.transcriptLoading = false;
+    pane.dispatchEvent(
+      new CustomEvent("openclaw-chat-transcript-loading-changed", { bubbles: true }),
+    );
+    await advancePrefetch();
+    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual([sessionKey]);
+  });
+
+  it("preserves presented snapshots while refreshing background sessions", async () => {
     const presentedSessionKey = "agent:main:presented";
     cacheChatSessionSnapshot(
       cache,
@@ -354,66 +362,33 @@ describe("recent session prefetch", () => {
     }
     await store.flush();
 
-    const request = vi.fn(async (_method: string, params: unknown) =>
-      historyResult((params as { sessionKey: string }).sessionKey),
-    );
-    const client = { request } as unknown as GatewayBrowserClient;
-    const backgroundRows = Array.from({ length: 25 }, (_, index) =>
+    const request = historyRequest();
+    const client = createTestGatewayClient(request);
+    const backgroundRows = Array.from({ length: 3 }, (_, index) =>
       row(`agent:main:background-${index}`, NOW - index - 1),
     );
     const rows = [row(presentedSessionKey, NOW), ...backgroundRows];
 
-    for (let listRevision = 1; listRevision <= 5; listRevision += 1) {
-      updatePrefetch({ client, listRevision, openSessionKeys: [presentedSessionKey], rows });
-      await vi.advanceTimersByTimeAsync(1_000);
-      await settlePromises();
+    updatePrefetch({ client, openSessionKeys: [presentedSessionKey], rows });
+    for (const { key } of backgroundRows) {
+      await advancePrefetch(1_000);
       await store.flush();
+      expect(store.readSavedAt(cacheKey(key))).not.toBeNull();
     }
 
     expect(request.mock.calls.map(sessionKeyFromCall)).toEqual(
-      backgroundRows.slice(0, 19).map(({ key }) => key),
+      backgroundRows.map(({ key }) => key),
     );
     expect(
       readChatSessionSnapshot(cache, snapshotHost, { sessionKey: presentedSessionKey }),
     ).toEqual(historySnapshot("presented"));
-    expect(store.readSavedAt(presentedSessionKey)).not.toBeNull();
-  });
+    expect(store.readSavedAt(cacheKey(presentedSessionKey))).not.toBeNull();
 
-  it("coalesces a newer list revision until the per-session cooldown expires", async () => {
-    const request = vi.fn(async (_method: string, params: unknown) =>
-      historyResult((params as { sessionKey: string }).sessionKey),
-    );
-    const client = { request } as unknown as GatewayBrowserClient;
-    const base = {
-      client,
-      openSessionKeys: [],
-    };
-    updatePrefetch({ ...base, listRevision: 1, rows: [row("agent:main:warm", NOW - 1)] });
-    await vi.advanceTimersByTimeAsync(2_000);
-    await settlePromises();
-    expect(request).toHaveBeenCalledTimes(1);
-
-    const newerActivityAt = Date.now() + 1;
-    updatePrefetch({
-      ...base,
-      listRevision: 2,
-      rows: [row("agent:main:warm", newerActivityAt)],
-    });
-    updatePrefetch({
-      ...base,
-      listRevision: 3,
-      rows: [row("agent:main:warm", newerActivityAt + 1)],
-    });
-    await vi.advanceTimersByTimeAsync(2_000);
-    await settlePromises();
-    expect(request).toHaveBeenCalledTimes(1);
-
-    await vi.advanceTimersByTimeAsync(27_000);
-    await settlePromises();
-    expect(request).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(2_000);
-    await settlePromises();
-    expect(request).toHaveBeenCalledTimes(2);
+    updatePrefetch({ client, openSessionKeys: [presentedSessionKey], rows });
+    await advancePrefetch(31_000);
+    await store.flush();
+    expect(request).toHaveBeenCalledTimes(backgroundRows.length);
+    expect(store.readSavedAt(cacheKey("agent:main:background-0"))).not.toBeNull();
   });
 
   it("rewarms complete stored history after an interleaved append miss", async () => {
@@ -435,13 +410,9 @@ describe("recent session prefetch", () => {
       },
     );
     await store.flush();
-    const previousSavedAt = store.readSavedAt(sessionKey);
+    const previousSavedAt = store.readSavedAt(cacheKey(sessionKey));
     cache.clear();
-    const liveMessage = {
-      role: "user",
-      content: "live broadcast",
-      __openclaw: { id: "live-user", seq: 6 },
-    };
+    const liveMessage = untimedMessage("user", "live broadcast", { id: "live-user", seq: 6 });
     const liveEvent = {
       sessionKey,
       message: liveMessage,
@@ -449,13 +420,15 @@ describe("recent session prefetch", () => {
       messageSeq: 6,
     };
     appendChatMessageToCache(cache, snapshotHost, { sessionKey }, liveMessage, liveEvent);
-    const deltaMessage = {
-      role: "assistant",
-      content: "delta reply",
-      __openclaw: { id: "delta-assistant", seq: 7 },
-    };
+    const deltaMessage = untimedMessage(
+      "assistant",
+      [{ type: "toolCall", id: "wait", name: "sessions_yield", arguments: {} }],
+      { id: "delta-assistant", seq: 7 },
+    );
+    const preparedDeltaMessage = { ...deltaMessage, activity: [] };
     const request = vi.fn(async () => ({
       kind: "delta",
+      activity: [{ messageId: "delta-assistant", items: [] }],
       messages: [
         liveEvent,
         {
@@ -469,33 +442,25 @@ describe("recent session prefetch", () => {
       sessionInfo: { key: sessionKey, kind: "direct", sessionId: "session-delta", updatedAt: 2 },
     }));
 
-    updatePrefetch({
-      client: { request } as unknown as GatewayBrowserClient,
-      listRevision: 1,
-      openSessionKeys: [],
-      rows: [row(sessionKey, NOW + 1)],
-    });
-    await vi.advanceTimersByTimeAsync(2_000);
-    await settlePromises();
+    updatePrefetch(prefetchState(request, [row(sessionKey, NOW + 1)]));
+    await advancePrefetch(2_000);
 
     expect(request).toHaveBeenCalledWith(
       "chat.history",
       expect.objectContaining({ cursor: "cursor-1", sessionKey }),
+      { signal: expect.any(AbortSignal), timeoutMs: 30_000 },
     );
-    expect(readChatSessionSnapshot(cache, snapshotHost, { sessionKey })).toEqual({
+    const expected = {
       deltaCursor: "cursor-2",
-      messages: [...priorMessages, liveMessage, deltaMessage],
+      transcriptMetadata: { key: sessionKey, kind: "direct", sessionId: "session-delta" },
+      messages: [...priorMessages, liveMessage, preparedDeltaMessage],
       pagination: { hasMore: false, completeSnapshot: true },
       sessionId: "session-delta",
-    });
-    expect(store.readSavedAt(sessionKey)).toBeGreaterThan(previousSavedAt ?? 0);
+    };
+    expect(readChatSessionSnapshot(cache, snapshotHost, { sessionKey })).toEqual(expected);
+    expect(store.readSavedAt(cacheKey(sessionKey))).toBeGreaterThan(previousSavedAt ?? 0);
     await store.flush();
-    expect(await new SessionSnapshotStore().read(sessionKey)).toEqual({
-      deltaCursor: "cursor-2",
-      messages: [...priorMessages, liveMessage, deltaMessage],
-      pagination: { hasMore: false, completeSnapshot: true },
-      sessionId: "session-delta",
-    });
+    expect(await new SessionSnapshotStore().read(cacheKey(sessionKey))).toEqual(expected);
   });
 
   it("retains the prior cursor when a delta carries transient active-run replay", async () => {
@@ -537,94 +502,28 @@ describe("recent session prefetch", () => {
       },
     }));
 
-    updatePrefetch({
-      client: { request } as unknown as GatewayBrowserClient,
-      listRevision: 1,
-      openSessionKeys: [],
-      rows: [row(sessionKey, NOW + 1)],
-    });
-    await vi.advanceTimersByTimeAsync(2_000);
-    await settlePromises();
+    updatePrefetch(prefetchState(request, [row(sessionKey, NOW + 1)]));
+    await advancePrefetch(2_000);
 
     expect(readChatSessionSnapshot(cache, snapshotHost, { sessionKey })?.deltaCursor).toBe(
       "cursor-1",
     );
   });
 
-  it("leaves active sessions for the presented pane to revalidate", async () => {
-    const sessionKey = "agent:main:active";
-    const request = vi.fn();
-
-    updatePrefetch({
-      client: { request } as unknown as GatewayBrowserClient,
-      listRevision: 1,
-      openSessionKeys: [],
-      rows: [{ ...row(sessionKey, NOW + 1), hasActiveRun: true, status: "running" }],
-    });
-    await vi.advanceTimersByTimeAsync(2_000);
-    await settlePromises();
+  it("pauses while hidden and resumes when the tab becomes visible", async () => {
+    const request = historyRequest();
+    updatePrefetch(prefetchState(request, [row("agent:main:hidden", NOW - 1)]));
+    fixture.setVisibility("hidden");
+    await advancePrefetch();
 
     expect(request).not.toHaveBeenCalled();
+    fixture.setVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await advancePrefetch();
+    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual(["agent:main:hidden"]);
   });
 
-  it("skips the cycle when another tab holds the Web Lock", async () => {
-    const request = vi.fn();
-    const locksRequest = vi.fn(
-      async (
-        _name: string,
-        _options: LockOptions,
-        callback: (lock: Lock | null) => Promise<void>,
-      ) => await callback(null),
-    );
-    Object.defineProperty(navigator, "locks", {
-      configurable: true,
-      value: { request: locksRequest },
-    });
-    updatePrefetch({
-      client: { request } as unknown as GatewayBrowserClient,
-      listRevision: 1,
-      openSessionKeys: [],
-      rows: [row("agent:main:locked", NOW - 1)],
-    });
-
-    await vi.advanceTimersByTimeAsync(2_000);
-    await settlePromises();
-
-    expect(locksRequest).toHaveBeenCalledOnce();
-    expect(request).not.toHaveBeenCalled();
-  });
-
-  it("does no lock or network work when the tab becomes hidden before idle", async () => {
-    const idle = { callback: null as IdleRequestCallback | null };
-    Object.defineProperty(window, "requestIdleCallback", {
-      configurable: true,
-      value: (callback: IdleRequestCallback) => {
-        idle.callback = callback;
-        return 1;
-      },
-    });
-    const request = vi.fn();
-    const locksRequest = vi.fn();
-    Object.defineProperty(navigator, "locks", {
-      configurable: true,
-      value: { request: locksRequest },
-    });
-    updatePrefetch({
-      client: { request } as unknown as GatewayBrowserClient,
-      listRevision: 1,
-      openSessionKeys: [],
-      rows: [row("agent:main:hidden", NOW - 1)],
-    });
-    await vi.advanceTimersByTimeAsync(1_500);
-    visibility = "hidden";
-    idle.callback?.({ didTimeout: false, timeRemaining: () => 50 });
-    await settlePromises();
-
-    expect(locksRequest).not.toHaveBeenCalled();
-    expect(request).not.toHaveBeenCalled();
-  });
-
-  it("logs fetch errors without retrying or stopping later candidates", async () => {
+  it("logs fetch errors without retrying or stopping later chats", async () => {
     const debug = vi.spyOn(console, "debug").mockImplementation(() => undefined);
     const request = vi.fn(async (_method: string, params: unknown) => {
       const sessionKey = (params as { sessionKey: string }).sessionKey;
@@ -633,15 +532,16 @@ describe("recent session prefetch", () => {
       }
       return historyResult(sessionKey);
     });
-    updatePrefetch({
-      client: { request } as unknown as GatewayBrowserClient,
-      listRevision: 1,
-      openSessionKeys: [],
-      rows: [row("agent:main:failed", NOW - 1), row("agent:main:succeeded", NOW - 2)],
-    });
+    updatePrefetch(
+      prefetchState(request, [
+        row("agent:main:failed", NOW - 1),
+        row("agent:main:succeeded", NOW - 2),
+      ]),
+    );
 
-    await vi.advanceTimersByTimeAsync(2_000);
-    await settlePromises();
+    await advancePrefetch();
+    expect(request.mock.calls.map(sessionKeyFromCall)).toEqual(["agent:main:failed"]);
+    await advancePrefetch();
 
     expect(request.mock.calls.map(sessionKeyFromCall)).toEqual([
       "agent:main:failed",
@@ -654,8 +554,7 @@ describe("recent session prefetch", () => {
     expect(
       readChatSessionSnapshot(cache, snapshotHost, { sessionKey: "agent:main:succeeded" }),
     ).not.toBeNull();
-    await vi.advanceTimersByTimeAsync(60_000);
-    await settlePromises();
+    await advancePrefetch(60_000);
     expect(
       request.mock.calls.filter((call) => sessionKeyFromCall(call).endsWith("failed")),
     ).toHaveLength(1);

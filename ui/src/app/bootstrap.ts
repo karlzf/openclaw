@@ -1,266 +1,251 @@
-import { gatewayOriginScope } from "@openclaw/gateway-client/browser";
-import {
-  parseControlUiFocusLocation,
-  type ControlUiFocusLocation,
-} from "@openclaw/session-url-contract";
-import type { RouteLocation } from "@openclaw/uirouter";
+import "./boot-capabilities.ts";
+import { gatewayCredentialScope } from "@openclaw/gateway-client/browser";
+import type { RouteLocation, RouterHistory } from "@openclaw/uirouter";
+import { ConnectErrorDetailCodes } from "../../../packages/gateway-protocol/src/connect-error-details.js";
 import type { GatewayBrowserClient } from "../api/gateway.ts";
+import { isSettingsTakeover } from "../app-navigation.ts";
+import { navigationUsesSessionRoster, sameRouteLocation } from "../app-route-paths.ts";
 import {
   createApplicationRouter,
   locationForRoute,
   routeIdFromPath,
-  sameRouteLocation,
   startApplicationRouter,
-  type ApplicationRouter,
+  warmApplicationRouteModule,
   type RouteId,
 } from "../app-routes.ts";
-import { setSessionPathBuilder } from "../app-session-path-builder.ts";
-import {
-  SIDEBAR_SESSION_NAV_COLLAPSE_QUERY,
-  sessionRefFromPath,
-} from "../app-session-route-paths.ts";
+import { sessionRefFromPath } from "../app-session-route-paths.ts";
+import { isGitHubHost } from "../components/github-link-eligibility.ts";
+import { i18n, isSupportedLocale } from "../i18n/index.ts";
 import { createAgentIdentityCapability } from "../lib/agents/identity.ts";
 import { createAgentCapability } from "../lib/agents/index.ts";
-import { createChannelCapability } from "../lib/channels/index.ts";
+import type { ChannelCapability, createChannelCapability } from "../lib/channels/index.ts";
 import { createRuntimeConfigCapability } from "../lib/config/runtime-config-capability.ts";
+import { landDueMemberOnNewSession } from "../lib/openclaw-id/member-welcome.ts";
+import { homeVisibleAtStartup } from "../lib/sessions/home-session.ts";
 import { createSessionCapability } from "../lib/sessions/index.ts";
-import { parseAgentSessionKey } from "../lib/sessions/session-key.ts";
-import { createWorkboardCapability } from "../lib/workboard/capability.ts";
-import { loadChatObserverDisplayPreference } from "../pages/chat/chat-observer-display.ts";
+import { openPreferredApplicationSession } from "../lib/sessions/route-navigation.ts";
+import { parseAgentSessionKey, resolveUiConfiguredMainKey } from "../lib/sessions/session-key.ts";
 import { sendSessionObserverVisibility } from "../pages/chat/chat-observer.ts";
 import {
   isDefaultChatLanding,
   startModelSetupFirstRunRedirectAfterLocation,
 } from "../pages/model-setup/first-run.ts";
+import { ControlUiPluginRuntime } from "../plugins/control-ui-runtime.ts";
 import { createAgentSelectionCapability } from "./agent-selection.ts";
-import { resolveControlUiDocumentMode, type ControlUiDocumentMode } from "./approval-deep-link.ts";
+import { selectShellRouteState } from "./app-host-route-state.ts";
+import { AssistantDock } from "./assistant-dock.ts";
+import { finishBootFrame } from "./boot-composer.ts";
+import { prepareApplicationStartup } from "./bootstrap-connection.ts";
+import {
+  applicationRouteLocation,
+  createInitialApplicationLocationResolver,
+  createPluginLanding,
+  isResolvedDefaultLanding,
+  navigateApplicationLink,
+  normalizeInitialApplicationLocation,
+  resolveBootstrapModelCatalogTarget,
+  resolveInitialApplicationLocation,
+  subscribeForegroundChatBootstrap,
+} from "./bootstrap-location.ts";
+import { createApplicationNavigationPreferences } from "./bootstrap-navigation-preferences.ts";
 import { createApplicationTheme } from "./bootstrap-theme.ts";
-import { createBrowserHistory, resolveControlUiPaths } from "./browser.ts";
+import {
+  subscribeBootRecordPersistence,
+  subscribeWarmBootConnection,
+} from "./bootstrap-warm-boot.ts";
+import { startBrowserAuthRecovery } from "./browser-auth-recovery.tsx";
+import { startBrowserTelemetryWhenEnabled } from "./browser-telemetry.ts";
 import { createChatAttachmentHandoff } from "./chat-attachment-handoff.ts";
 import { createChatSubmissions } from "./chat-submissions.ts";
 import { createApplicationConfigCapability } from "./config.ts";
-import { createConnectionBootstrapCoordinator } from "./connection-bootstrap.ts";
-import type {
-  ApplicationNavigationOptions,
-  ApplicationContext,
-  ApplicationNavigationPreferences,
-  ApplicationNavigationPreferencesSnapshot,
-} from "./context.ts";
+import {
+  createConnectionBootstrapCoordinator,
+  pendingReconnectReply,
+} from "./connection-bootstrap.ts";
+import type { CanonicalHistoryWrite, MountedApplicationShell } from "./context-types.ts";
+import type { ApplicationNavigationOptions, ApplicationContext } from "./context.ts";
 import { createScopeUpgradeCapability } from "./device-scope-upgrade.ts";
+import type { EarlyApplicationGateway } from "./early-gateway.ts";
 import { startGatewayPageActivation } from "./gateway-page-activation.ts";
+import { startGatewayPresenceActivity } from "./gateway-presence-activity.ts";
 import { createApplicationGateway } from "./gateway-store.ts";
+import { createGuestWelcome } from "./guest-welcome-handle.ts";
+import { startControlUiInteractionTiming } from "./interaction-timing.ts";
+import { startLinkReaderRouting } from "./link-reader-routing.ts";
+import { startMcpAppRouting } from "./mcp-app-link-routing.ts";
+import { isMobileNavLayout, usesBrowserDrawer } from "./mobile-nav-layout.ts";
 import { createNativeChatDrafts } from "./native-bridge.ts";
-import { startNativeLinkRouting } from "./native-link-routing.ts";
-import { createNativeNotificationsCapability } from "./native-notifications.ts";
+import type { NativeConversationBridge } from "./native-conversation-types.ts";
+import { prepareNativeUpdateFallback, startNativeLinkRouting } from "./native-link-routing.ts";
 import { createApplicationOverlays } from "./overlays.ts";
 import { isBrowserPanelAvailable } from "./panel-availability.ts";
+import {
+  rememberProfileAppearanceIdentity,
+  seedProfileAppearancePrefs,
+} from "./server-prefs-profile.ts";
+import { applyServerUiPrefs } from "./server-prefs-reconcile.ts";
+import { extractProfileUiPrefs, PROFILE_UI_PREFERENCE_KEYS } from "./server-prefs-state.ts";
 import { createApplicationPlacementStartup } from "./session-placement-startup.ts";
 import {
   loadGatewaySessionSelection,
   loadSettings,
   patchSettings,
-  persistSessionToken,
   resolveGatewayCredentialsForUrlEdit,
-  resolvePageGatewaySettings,
-  saveSettings,
-  type UiSettings,
 } from "./settings.ts";
+import { createSidebarAttentionStore } from "./sidebar-attention-store.ts";
 import { createStartupLifecycle, type StartupStep } from "./startup-lifecycle.ts";
-import {
-  normalizeLegacyTerminalViewLocation,
-  resolveApplicationStartupSettings,
-} from "./startup-settings.ts";
+import { bindUpdateConfigWriteInterlock } from "./update-config-interlock.ts";
+import { bindUpdateToast } from "./update-toast.ts";
 import { openUpdateFailureTriage } from "./update-triage.ts";
+import { seedUserPreferences } from "./user-prefs-cache.ts";
 import { createWebPushCapability } from "./web-push.ts";
 
-function createApplicationNavigationPreferences(
-  initialSettings: UiSettings,
-  navCollapsed: boolean,
-): ApplicationNavigationPreferences {
-  let snapshot: ApplicationNavigationPreferencesSnapshot = {
-    navCollapsed,
-    navWidth: initialSettings.navWidth,
-    sidebarEntries: initialSettings.sidebarEntries,
-    pinnedAgentIds: initialSettings.pinnedAgentIds ?? [],
-  };
-  const listeners = new Set<(next: ApplicationNavigationPreferencesSnapshot) => void>();
-
-  return {
-    get snapshot() {
-      return snapshot;
-    },
-    update(patch) {
-      const nextSnapshot = { ...snapshot, ...patch };
-      const persistedChanged =
-        nextSnapshot.navWidth !== snapshot.navWidth ||
-        nextSnapshot.sidebarEntries !== snapshot.sidebarEntries ||
-        nextSnapshot.pinnedAgentIds !== snapshot.pinnedAgentIds;
-      if (!persistedChanged && nextSnapshot.navCollapsed === snapshot.navCollapsed) {
-        return;
-      }
-      if (persistedChanged) {
-        patchSettings({
-          navWidth: nextSnapshot.navWidth,
-          sidebarEntries: [...nextSnapshot.sidebarEntries],
-          pinnedAgentIds: [...nextSnapshot.pinnedAgentIds],
-        });
-      }
-      snapshot = nextSnapshot;
-      for (const listener of listeners) {
-        listener(snapshot);
-      }
-    },
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-  };
-}
-
-export type ApplicationRuntime = {
-  readonly context: ApplicationContext<RouteId>;
-  readonly router: ApplicationRouter;
-  readonly documentMode: ControlUiDocumentMode | null;
-  readonly focusLocation: ControlUiFocusLocation | null;
-  readonly pendingGatewayConnection: {
-    readonly gatewayUrl: string;
-    readonly token: string | null;
-  } | null;
-  readonly confirmPendingGatewayConnection: () => void;
-  readonly cancelPendingGatewayConnection: () => void;
-  start: () => Promise<void>;
-  stop: () => void;
-};
-
-type BootstrapApplicationDependencies = {
-  sessionPathBuilderReady?: Promise<void>;
-};
-
-type PendingRouterStartNavigation = {
-  routeId: RouteId;
-  location: RouteLocation;
-  mode: "push" | "replace";
-};
+export type { ApplicationRuntime } from "./application-runtime.ts";
 
 export function bootstrapApplication(
-  dependencies: BootstrapApplicationDependencies = {},
-): ApplicationRuntime {
-  const history = createBrowserHistory();
-  const startupLocation = history.location();
-  const [basePath, resourceBasePath] = resolveControlUiPaths(
-    startupLocation.pathname || globalThis.location?.pathname || "/",
-  );
-  const documentMode = resolveControlUiDocumentMode(startupLocation.pathname, basePath);
-  const persistedSettings = loadSettings();
-  const initialSettings = documentMode
-    ? resolvePageGatewaySettings(persistedSettings)
-    : persistedSettings;
-  const startup = resolveApplicationStartupSettings(initialSettings, startupLocation);
-  const startupTargetSelection =
-    gatewayOriginScope(startup.settings.gatewayUrl) ===
-    gatewayOriginScope(initialSettings.gatewayUrl)
-      ? null
-      : loadGatewaySessionSelection(startup.settings.gatewayUrl);
-  const settings = startupTargetSelection
-    ? {
-        ...startup.settings,
-        ...startupTargetSelection,
-        selectedAgentId: startupTargetSelection.selectedAgentId,
-      }
-    : startup.settings;
-  if (
-    startup.location.pathname !== startupLocation.pathname ||
-    startup.location.search !== startupLocation.search ||
-    startup.location.hash !== startupLocation.hash
-  ) {
-    // Remove URL credentials before deferred routing or Gateway authentication can expose them.
-    history.replace(startup.location);
-  }
-  if (startup.changed) {
-    if (documentMode) {
-      persistSessionToken(settings.gatewayUrl, settings.token);
-    } else {
-      saveSettings(settings);
-    }
-  }
-  let applicationLocation = normalizeLegacyTerminalViewLocation(startup.location, basePath);
-  const startupSearchParams = new URLSearchParams(applicationLocation.search);
-  const hasSidebarCollapseIntent =
-    startupSearchParams.get(SIDEBAR_SESSION_NAV_COLLAPSE_QUERY.name) ===
-    SIDEBAR_SESSION_NAV_COLLAPSE_QUERY.value;
-  if (hasSidebarCollapseIntent) {
-    // Sidebar-row hrefs mark new-tab intent once; strip it so copied URLs and reloads stay canonical.
-    startupSearchParams.delete(SIDEBAR_SESSION_NAV_COLLAPSE_QUERY.name);
-    const search = startupSearchParams.toString();
-    applicationLocation = { ...applicationLocation, search: search ? `?${search}` : "" };
-  }
-  if (applicationLocation !== startup.location) {
-    history.replace(applicationLocation);
-  }
-  const focusLocation = parseControlUiFocusLocation(applicationLocation, basePath);
-  // Focus documents render before the shell; starting the application router
-  // would rewrite their reserved presentation route into an ordinary page.
-  const startsApplicationRouter = documentMode === null && focusLocation === null;
+  initial = prepareApplicationStartup(),
+  earlyGateway?: EarlyApplicationGateway,
+): import("./application-runtime.ts").ApplicationRuntime {
+  const {
+    history,
+    basePath,
+    resourceBasePath,
+    documentMode,
+    startup,
+    settings,
+    applicationLocation,
+    focusLocation,
+    startsApplicationRouter,
+    ownsWarmBoot,
+    hasPendingGateway,
+  } = initial;
   const firstRunDefaultLanding =
-    startsApplicationRouter && isDefaultChatLanding(applicationLocation, basePath, routeIdFromPath);
-  const sessionPathBuilderReady =
-    dependencies.sessionPathBuilderReady ??
-    (documentMode ||
-    (focusLocation?.status === "valid" && focusLocation.target.kind !== "dashboard")
-      ? Promise.resolve()
-      : import("@openclaw/session-url-contract").then((contract) => {
-          setSessionPathBuilder(contract.buildControlUiSessionPath);
-        }));
-
-  const hasPendingGateway = startup.pendingGatewayUrl !== null;
+    startsApplicationRouter && isDefaultChatLanding(applicationLocation, basePath);
+  const connectionBootstrap = createConnectionBootstrapCoordinator();
   const gateway = createApplicationGateway(
     settings,
     startup.password ?? "",
     hasPendingGateway ? "" : (startup.pendingBootstrapToken ?? ""),
-    undefined,
     {
+      earlyGateway,
+      connectionBootstrap,
       persistDefaultConnectionSettings: documentMode === null,
+      ownsWarmBoot,
       resourceBasePath,
+      getModelCatalogTarget: (gatewayUrl) => {
+        const { hello } = gateway.snapshot;
+        return resolveBootstrapModelCatalogTarget(history.location(), basePath, gatewayUrl, {
+          visible: homeVisibleAtStartup(hello, initial.bootRecord),
+          mainKey: resolveUiConfiguredMainKey({ hello, agentsList: initial.bootRecord?.agents }),
+        });
+      },
       ...(!hasPendingGateway && startup.pendingBootstrapProfile
         ? { bootstrapProfile: startup.pendingBootstrapProfile }
         : {}),
+      ...(startup.nativeClient ? { clientOptions: startup.nativeClient } : {}),
     },
   );
-  const connectionBootstrap = createConnectionBootstrapCoordinator();
+  const getGatewayAuth = () => ({
+    hello: gateway.snapshot.phase === "connected" ? gateway.snapshot.hello : null,
+    settings: { token: gateway.connection.token },
+    password: gateway.connection.password,
+  });
+  const documentGatewayScope = gatewayCredentialScope(
+    `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}${resourceBasePath}`,
+  );
+  const isDocumentGateway = () =>
+    gatewayCredentialScope(gateway.connection.gatewayUrl) === documentGatewayScope;
+  const stopBrowserAuthRecovery = startBrowserAuthRecovery(resourceBasePath, () =>
+    isDocumentGateway() ? getGatewayAuth() : {},
+  );
+  const chatSubmissions = createChatSubmissions();
+  const router = createApplicationRouter();
+  const bootRecord = initial.bootRecord;
+  let warmBoot = bootRecord !== null;
+  const warmBootConnectionRevision = gateway.connectionRevision;
+  initial.prewarmChatSnapshot();
+  if (startsApplicationRouter && !firstRunDefaultLanding) {
+    warmApplicationRouteModule(router, applicationLocation, basePath);
+  }
+  const stopWarmBootConnection = ownsWarmBoot
+    ? subscribeWarmBootConnection(gateway, bootRecord, () => {
+        warmBoot = false;
+        finishBootFrame();
+      })
+    : undefined;
   const agents = createAgentCapability(gateway);
   const startupLifecycle = createStartupLifecycle();
-  const deferInitialLocationUntilGateway =
-    firstRunDefaultLanding && !parseAgentSessionKey(settings.sessionKey);
+  const parsedInitialSession = parseAgentSessionKey(settings.sessionKey);
+  const deferInitialLocationUntilGateway = firstRunDefaultLanding && !parsedInitialSession;
   let resolveInitialFirstRunDecision: (() => void) | null = null;
-  const initialFirstRunDecision = deferInitialLocationUntilGateway
+  const initialFirstRunDecision = firstRunDefaultLanding
     ? new Promise<void>((resolve) => {
         resolveInitialFirstRunDecision = resolve;
       })
     : null;
-  const initialLocationReady = (
-    documentMode || focusLocation
-      ? Promise.resolve(applicationLocation)
-      : Promise.all([sessionPathBuilderReady, import("./bootstrap-location.ts")]).then(
-          ([, location]) =>
-            location.resolveInitialApplicationLocation({
-              location: applicationLocation,
-              basePath,
-              sessionKey: settings.sessionKey,
-              gateway,
-              agentsList: () => agents.state.agentsList,
-              selectedAgentId: settings.selectedAgentId,
-              signal: startupLifecycle.signal,
-            }),
-        )
-  ).catch((error: unknown) => {
-    // stop() aborts an eager unscoped-session lookup even when start() returns
-    // at the lazy-chunk guard, so consume that teardown-only rejection here.
-    if (startupLifecycle.signal.aborted) {
-      return applicationLocation;
-    }
-    throw error;
+  const resolveInitialLocation = createInitialApplicationLocationResolver({
+    fallback: applicationLocation,
+    signal: startupLifecycle.signal,
+    resolve: () =>
+      documentMode || focusLocation
+        ? Promise.resolve(applicationLocation)
+        : resolveInitialApplicationLocation({
+            location: applicationLocation,
+            basePath,
+            sessionKey: settings.sessionKey,
+            gateway,
+            agentsList: () => agents.state.agentsList,
+            ensureAgentsList: () => agents.ensureList(),
+            selectedAgentId: settings.selectedAgentId,
+            signal: startupLifecycle.signal,
+          }),
   });
-  const agentIdentity = createAgentIdentityCapability(gateway);
+  const initialRoutingLocation =
+    firstRunDefaultLanding && parsedInitialSession
+      ? normalizeInitialApplicationLocation(
+          applicationLocation,
+          basePath,
+          settings.sessionKey,
+          parsedInitialSession.agentId,
+        )
+      : applicationLocation;
+  const initialRoutingLocationReady = firstRunDefaultLanding
+    ? Promise.resolve(initialRoutingLocation)
+    : resolveInitialLocation();
+  const config = createApplicationConfigCapability({
+    resourceBasePath,
+    getAuth: getGatewayAuth,
+  });
+  const documentPreferences = isDocumentGateway() ? config.preferences : undefined;
+  if (documentPreferences) {
+    const scope = gateway.connection.gatewayUrl;
+    const { profileId, entries } = documentPreferences;
+    rememberProfileAppearanceIdentity(scope, profileId ?? null);
+    if (profileId && entries) {
+      seedProfileAppearancePrefs(scope, profileId, extractProfileUiPrefs(entries));
+    }
+    applyServerUiPrefs(documentPreferences.config ?? {}, {
+      scope,
+      profileId,
+      navigationConfirmed: entries !== undefined,
+      onApplied: (patch) => Object.assign(settings, patch),
+    });
+    if (isSupportedLocale(settings.locale)) {
+      void i18n.setLocale(settings.locale);
+    }
+  }
+  let firstPreferencesConnection = true;
+  const stopBootstrapPreferences = gateway.subscribe((snapshot) => {
+    if (snapshot.phase !== "connected" || !snapshot.client || !firstPreferencesConnection) {
+      return;
+    }
+    firstPreferencesConnection = false;
+    const { profileId, entries } = documentPreferences ?? {};
+    if (isDocumentGateway() && profileId === snapshot.selfUser?.id && profileId && entries) {
+      seedUserPreferences(snapshot.client, profileId, PROFILE_UI_PREFERENCE_KEYS, entries);
+    }
+  });
+  const theme = createApplicationTheme(settings, gateway);
   const agentSelection = createAgentSelectionCapability(
     gateway,
     agents,
@@ -274,61 +259,170 @@ export function bootstrapApplication(
           },
         }
       : undefined,
+    {
+      get settings() {
+        return theme.settings;
+      },
+      subscribe: theme.subscribe,
+      patch: patchSettings,
+    },
   );
-  const channels = createChannelCapability(gateway);
+  const settingsAgentSelection = createAgentSelectionCapability(
+    gateway,
+    agents,
+    undefined,
+    undefined,
+    { requireConfiguredAgent: true },
+  );
+  let channels: ChannelCapability | undefined;
+  const acquireChannels = (create: typeof createChannelCapability): ChannelCapability => {
+    startupLifecycle.signal.throwIfAborted();
+    if (!channels) {
+      const owner = create(gateway);
+      channels = owner;
+      startupLifecycle.addDisposer(() => owner.dispose());
+    }
+    return channels;
+  };
+  const stopForegroundBootstrap = subscribeForegroundChatBootstrap({
+    router,
+    chatSubmissions,
+    gateway,
+    agents,
+    agentSelection,
+    connectionBootstrap,
+    initialChatRoute:
+      startsApplicationRouter &&
+      sessionRefFromPath(applicationLocation.pathname, basePath) !== null,
+  });
   const scopeUpgrade = createScopeUpgradeCapability(gateway);
-  const config = createApplicationConfigCapability({
-    resourceBasePath,
-    auth: {
-      settings: { token: settings.token },
-      password: startup.password ?? "",
+  const sessions = createSessionCapability(gateway, agentSelection, {
+    initialRosterVisible:
+      !startsApplicationRouter ||
+      (!usesBrowserDrawer(isMobileNavLayout()) &&
+        navigationUsesSessionRoster(routeIdFromPath(applicationLocation.pathname, basePath))),
+    bootRecord,
+    connectionBootstrap,
+  });
+  const bootRecordPersistence = ownsWarmBoot
+    ? subscribeBootRecordPersistence({ gateway, agents, sessions }, bootRecord)
+    : undefined;
+  const runtimeConfig = createRuntimeConfigCapability(gateway, {
+    current: () => {
+      const preferences = config.preferences;
+      return isDocumentGateway() &&
+        (gateway.snapshot.phase !== "connected" ||
+          preferences?.profileId === gateway.snapshot.selfUser?.id)
+        ? (preferences?.config ?? null)
+        : null;
+    },
+    subscribe: config.subscribe,
+    scheduleBackground: (task) => {
+      const client = gateway.snapshot.client;
+      return client && pendingReconnectReply(client)
+        ? connectionBootstrap.run(task, task, { background: true })
+        : task();
     },
   });
-  const sessions = createSessionCapability(gateway);
-  const workboard = createWorkboardCapability();
-  const runtimeConfig = createRuntimeConfigCapability(gateway);
   const overlays = createApplicationOverlays(gateway, {
     connectionBootstrap,
     drainConfigWrites: () => runtimeConfig.waitForPendingWrites(),
     onUpdateFailure: (failure, admission) =>
       void openUpdateFailureTriage(context, failure, admission),
   });
-  // App-updater interlock: writing config (or restarting the gateway) while
-  // the updater runs can corrupt the install; pause config writes until the
-  // update settles. Wired app-lifetime so page unmounts cannot strand it.
-  const syncConfigWriteSuspension = () => {
-    const update = overlays.snapshot;
-    runtimeConfig.setWritesSuspended(update.updateRunning || update.updateReconciliationPending);
-  };
-  const stopConfigWriteSuspension = overlays.subscribe(syncConfigWriteSuspension);
-  syncConfigWriteSuspension();
-  const navigation = createApplicationNavigationPreferences(
-    settings,
-    hasSidebarCollapseIntent &&
-      sessionRefFromPath(applicationLocation.pathname, basePath)?.namespace === "chat",
-  );
-  const theme = createApplicationTheme(settings);
+  const sidebarAttention = createSidebarAttentionStore({
+    acquireChannels,
+    gateway,
+    config,
+    agentSelection,
+    agents,
+    overlays,
+    connectionBootstrap,
+  });
+  const stopConfigWriteSuspension = bindUpdateConfigWriteInterlock(overlays, runtimeConfig);
+  const stopUpdateToast = bindUpdateToast(gateway, overlays);
+  const navigation = createApplicationNavigationPreferences(theme);
   const nativeChatDrafts = createNativeChatDrafts();
+  let shell: MountedApplicationShell | undefined;
+  const shouldOpenExternally = (hostname: string) => {
+    const { openGitHubLinksExternally, openLinksExternally } = theme.settings;
+    if (
+      openGitHubLinksExternally !== undefined &&
+      (isGitHubHost(hostname) ||
+        gateway.snapshot.pluginCapabilities?.controlUiLinkReaders?.some(
+          (reader) => reader.pluginId === "github" && reader.linkReader.hosts.includes(hostname),
+        ))
+    ) {
+      return openGitHubLinksExternally;
+    }
+    return openLinksExternally === true;
+  };
+  const mcpAppRouting = startMcpAppRouting({
+    navigate: (route, options) => context.navigate(route, options),
+  });
+  const linkReaderRouting = startLinkReaderRouting(() => gateway.snapshot, {
+    shouldOpenExternally,
+  });
   const nativeLinkRouting = startNativeLinkRouting({
+    shouldOpenExternally: (hostname) =>
+      theme.settings.openLinksExternally === true || shouldOpenExternally(hostname),
+    signal: startupLifecycle.signal,
+    canPresentBrowserPanel: () => {
+      return (
+        shell?.element.isConnected === true &&
+        !isSettingsTakeover(
+          selectShellRouteState(router.getState()).routeId,
+          gateway.snapshot.hello?.controlUiTabs,
+          selectShellRouteState(router.getState()).location,
+          basePath,
+        )
+      );
+    },
+    prepareNativeUpdateFallback: () => prepareNativeUpdateFallback(overlays),
     shouldOpenInControlUiBrowser: () =>
       loadSettings().openLinksInControlUiBrowser === true &&
       isBrowserPanelAvailable(gateway.snapshot) &&
-      document.querySelector("openclaw-app-shell")?.isConnected === true,
+      shell?.element.isConnected === true,
   });
-  const nativeNotifications = createNativeNotificationsCapability();
+  let nativeDeviceSettings: ApplicationContext["nativeDeviceSettings"] = null;
+  let nativeNotifications: ApplicationContext["nativeNotifications"] = null;
   const webPush = createWebPushCapability(gateway, { connectionBootstrap });
-  const chatSubmissions = createChatSubmissions();
   const placementStartup = createApplicationPlacementStartup({
     gateway,
     sessions,
     chatSubmissions,
   });
-  const chatAttachmentHandoff = createChatAttachmentHandoff();
-  const router = createApplicationRouter();
+  const chatAttachmentHandoff = createChatAttachmentHandoff(gateway);
+  let canonicalRequest: CanonicalHistoryWrite | undefined;
+  let canonicalHistoryWrite: CanonicalHistoryWrite | undefined;
+  const writeHistory = (mode: "push" | "replace", next: RouteLocation) => {
+    const request = canonicalRequest;
+    canonicalRequest = undefined;
+    const previous = canonicalHistoryWrite;
+    // Only this delegated write carries the continuation; nested ordinary writes
+    // must retire pending focus, and cached route publication must not inherit it.
+    canonicalHistoryWrite =
+      mode === "replace" &&
+      request &&
+      sameRouteLocation(history.location(), request.source) &&
+      sameRouteLocation(next, request.destination)
+        ? request
+        : undefined;
+    try {
+      history[mode](next);
+    } finally {
+      canonicalHistoryWrite = previous;
+    }
+  };
+  const routerHistory: RouterHistory = {
+    location: () => history.location(),
+    listen: (listener) => history.listen(listener),
+    push: (next) => writeHistory("push", next),
+    replace: (next) => writeHistory("replace", next),
+  };
   let routerStarted = false;
-  // Pre-start navigations are invisible to history; retain the latest request so
-  // router.start() cannot resolve the stale browser URL over the user's route.
-  let pendingRouterStartNavigation: PendingRouterStartNavigation | null = null;
+  let pendingRouterStartNavigation: { location: RouteLocation; mode: "push" | "replace" } | null =
+    null;
   let pendingGatewayConnection =
     startup.pendingGatewayUrl !== null
       ? {
@@ -342,11 +436,33 @@ export function bootstrapApplication(
       : null;
   let lastPostConnectClient: GatewayBrowserClient | null = null;
   let lastRecoveryClient: GatewayBrowserClient | null = null;
+  let browserBootstrapAttempted = Boolean(
+    hasPendingGateway || startup.nativeClient || startup.pendingBootstrapToken,
+  );
+  const initialConnectionRevision = gateway.connectionRevision;
+  let firstConfigConnection = true;
   const stopPostConnect = gateway.subscribe((snapshot) => {
-    connectionBootstrap.synchronize({
-      client: snapshot.client,
-      connected: snapshot.phase === "connected",
-    });
+    if (snapshot.phase === "connected") {
+      browserBootstrapAttempted = true;
+    }
+    if (
+      !browserBootstrapAttempted &&
+      snapshot.phase === "stopped" &&
+      (snapshot.lastErrorCode === ConnectErrorDetailCodes.AUTH_TOKEN_MISSING ||
+        snapshot.lastErrorCode === ConnectErrorDetailCodes.AUTH_PASSWORD_MISSING)
+    ) {
+      browserBootstrapAttempted = true;
+      startupLifecycle.trackDisposer(
+        import("./browser-bootstrap.runtime.ts").then(({ startBrowserBootstrapRecovery }) =>
+          gateway.snapshot.client === snapshot.client &&
+          gateway.connectionRevision === initialConnectionRevision &&
+          !startupLifecycle.signal.aborted
+            ? startBrowserBootstrapRecovery(gateway, basePath)
+            : () => {},
+        ),
+        () => {},
+      );
+    }
     if (snapshot.phase !== "connected" || !snapshot.client) {
       lastPostConnectClient = null;
       lastRecoveryClient = null;
@@ -355,47 +471,21 @@ export function bootstrapApplication(
     const client = snapshot.client;
     if (lastPostConnectClient !== client) {
       lastPostConnectClient = client;
-      void connectionBootstrap.run("config", () =>
-        config.refresh({
-          auth: {
-            hello: snapshot.hello,
-            settings: { token: gateway.connection.token },
-            password: gateway.connection.password,
-          },
-        }),
-      );
-      void connectionBootstrap.run("session-observer", () =>
-        sendSessionObserverVisibility(client, loadChatObserverDisplayPreference() !== "off"),
+      const ifNeeded = firstConfigConnection;
+      firstConfigConnection = false;
+      void config.refresh({ ifNeeded, signal: startupLifecycle.signal });
+      void connectionBootstrap.run(
+        "session-observer",
+        () => sendSessionObserverVisibility(gateway.snapshot),
+        { background: Boolean(pendingReconnectReply(client)) },
       );
     }
-    // Recovery scope resolves after hello, so dedupe its later publication independently.
     if (!client.recoveryScopeReady || lastRecoveryClient === client) {
       return;
     }
     lastRecoveryClient = client;
     placementStartup.resumeRecovery();
   });
-  const routeLocation = (routeId: RouteId, options?: ApplicationNavigationOptions) => {
-    const location = locationForRoute(routeId, basePath);
-    const activeMatch = router.getState().matches[0];
-    const activeDynamicPath =
-      activeMatch?.routeId === routeId && routeId === "workboard"
-        ? activeMatch.location.pathname
-        : null;
-    if (
-      options?.pathname !== undefined ||
-      options?.search !== undefined ||
-      options?.hash !== undefined
-    ) {
-      return {
-        ...location,
-        pathname: options?.pathname ?? activeDynamicPath ?? location.pathname,
-        search: options?.search ?? "",
-        hash: options?.hash ?? "",
-      };
-    }
-    return location;
-  };
   const confirmPendingGatewayConnection = () => {
     const pending = pendingGatewayConnection;
     if (!pending) {
@@ -418,49 +508,109 @@ export function bootstrapApplication(
   const cancelPendingGatewayConnection = () => {
     pendingGatewayConnection = null;
   };
+  const pluginLanding =
+    firstRunDefaultLanding && !initial.startupLocationChanged
+      ? createPluginLanding({
+          startup: applicationLocation,
+          history,
+          basePath,
+          initialRoutingLocation,
+          setupDecision: initialFirstRunDecision,
+          resolveInitialLocation,
+          signal: startupLifecycle.signal,
+          replace: (route, location) => context.replace(route, location),
+        })
+      : undefined;
   const navigateWithMode = (
     routeId: RouteId,
     options: ApplicationNavigationOptions | undefined,
     requested: "push" | "replace",
+    canonicalSource?: Readonly<RouteLocation>,
   ) => {
-    const location = routeLocation(routeId, options);
-    // Preserve pre-start navigation exactly as the fire-and-forget entry point does.
+    pluginLanding?.cancel();
+    const location = applicationRouteLocation(router, basePath, routeId, options);
     if (!routerStarted) {
-      pendingRouterStartNavigation = { routeId, location, mode: requested };
+      pendingRouterStartNavigation = { location, mode: requested };
     }
-    // Re-clicking the active nav item must not stack identical history
-    // entries: Back would appear dead until every duplicate is popped.
     const samePage = routerStarted && sameRouteLocation(history.location(), location);
     const historyMode = samePage ? "replace" : requested;
-    const navigationPromise = router.navigate(routeId, context, { history: historyMode }, location);
-    void navigationPromise.catch((error: unknown) => {
-      console.error("[openclaw] route navigation failed", error);
-    });
-    return navigationPromise;
+    const previousRequest = canonicalRequest;
+    // Only context.replace supplies canonicalSource; the history delegate still validates the write.
+    canonicalRequest =
+      canonicalSource && sameRouteLocation(history.location(), canonicalSource)
+        ? { source: { ...canonicalSource }, destination: { ...location } }
+        : undefined;
+    try {
+      const navigationPromise = router.navigate(
+        routeId,
+        context,
+        { history: historyMode },
+        location,
+      );
+      void navigationPromise.catch((error: unknown) => {
+        console.error("[openclaw] route navigation failed", error);
+      });
+      return navigationPromise;
+    } finally {
+      canonicalRequest = previousRequest;
+    }
   };
   const navigateAndWait = (routeId: RouteId, options?: ApplicationNavigationOptions) =>
     navigateWithMode(routeId, options, "push");
-  const context: ApplicationContext<RouteId> = {
+  const plugins = new ControlUiPluginRuntime(() => context, pluginLanding?.offer);
+  const guestWelcome = startsApplicationRouter
+    ? createGuestWelcome({
+        gateway,
+        isHomeLanding: async () =>
+          firstRunDefaultLanding &&
+          isResolvedDefaultLanding(resolveInitialLocation(), history, basePath),
+        openSession: (sessionKey, agentId) =>
+          openPreferredApplicationSession(context, sessionKey, agentId),
+      })
+    : undefined;
+  let nativeConversation: NativeConversationBridge | null = null;
+  const context: ApplicationContext = {
     basePath,
     resourceBasePath,
     lifecycleAbortSignal: startupLifecycle.signal,
+    router,
+    get routeOutlet() {
+      return shell?.routeOutlet;
+    },
     gateway,
     connectionBootstrap,
     agents,
-    agentIdentity,
+    get offlineSessionDefaults() {
+      return warmBoot && gateway.connectionRevision === warmBootConnectionRevision
+        ? (bootRecordPersistence?.readSessionDefaults() ?? null)
+        : null;
+    },
+    agentIdentity: createAgentIdentityCapability(gateway, bootRecordPersistence?.readAgentIdentity),
     agentSelection,
-    channels,
+    settingsAgentSelection,
+    acquireChannels,
     config,
     scopeUpgrade,
+    sidebarAttention,
     runtimeConfig,
     sessions,
     placementStartup,
-    workboard,
+    plugins,
+    guestWelcome,
+    assistantDock: new AssistantDock(),
     overlays,
     navigation,
     theme,
     nativeChatDrafts,
-    nativeNotifications,
+    get nativeConversation() {
+      return nativeConversation;
+    },
+    get nativeDeviceSettings() {
+      return nativeDeviceSettings;
+    },
+    get nativeNotifications() {
+      return nativeNotifications;
+    },
     webPush,
     chatSubmissions,
     chatAttachmentHandoff,
@@ -468,62 +618,117 @@ export function bootstrapApplication(
       void navigateAndWait(routeId, options);
     },
     navigateAndWait,
-    replace: (routeId, options) => {
-      void navigateWithMode(routeId, options, "replace");
+    get canonicalHistoryWrite() {
+      return canonicalHistoryWrite;
+    },
+    replace: (routeId, options, canonicalSource) => {
+      void navigateWithMode(routeId, options, "replace", canonicalSource);
     },
     revalidate: (routeId) => router.revalidate(context, routeId),
-    preload: (routeId, options) => router.preloadLocation(routeLocation(routeId, options), context),
+    preload: (routeId) => router.preloadLocation(locationForRoute(routeId, basePath), context),
   };
   return {
     context,
     router,
     documentMode,
+    navigateAppLink: (url) => navigateApplicationLink(context, url),
+    get readOnlyConfig() {
+      return isDocumentGateway() ? config.current.readOnlyConfig : undefined;
+    },
+    get warmBoot() {
+      return warmBoot && gateway.connectionRevision === warmBootConnectionRevision;
+    },
     focusLocation,
     get pendingGatewayConnection() {
       return pendingGatewayConnection;
     },
     confirmPendingGatewayConnection,
     cancelPendingGatewayConnection,
+    setShell: (owner) => {
+      shell = owner;
+    },
     start: () => {
+      const { bootstrapToken, token, password } = gateway.connection;
+      const waitForHello = bootstrapToken && !token && !password && isDocumentGateway();
+      if (!startupLifecycle.signal.aborted && !waitForHello) {
+        void config.refresh({ ifNeeded: true, signal: startupLifecycle.signal });
+      }
       const stopRouter = () => router.stop();
+      const earlyNewConnection = earlyGateway !== undefined && !earlyGateway.credentials;
       if (startsApplicationRouter) {
         startupLifecycle.addDisposer(stopRouter);
       }
       const steps: StartupStep[] = [
         () => {
           gateway.start();
-          return () => gateway.stop();
+          return () => {
+            if (earlyNewConnection && !gateway.snapshot.client) {
+              earlyGateway.transport.client.stop();
+            }
+            gateway.stop();
+          };
         },
         () => startGatewayPageActivation(gateway, document, window),
-        () => sessionPathBuilderReady,
+        () => startGatewayPresenceActivity(gateway, document),
+        () => startBrowserTelemetryWhenEnabled(gateway, config, basePath, isDocumentGateway),
+        () => startControlUiInteractionTiming(gateway, router, basePath, isDocumentGateway),
+        () => guestWelcome?.start(),
+        () => {
+          let stopLanding: (() => void) | undefined;
+          const start = () => {
+            if (!stopLanding && startsApplicationRouter && config.current.openclawIdEnabled) {
+              stopLanding = landDueMemberOnNewSession(gateway, {
+                isDefaultLanding: async () =>
+                  firstRunDefaultLanding &&
+                  isResolvedDefaultLanding(resolveInitialLocation(), history, basePath),
+                openNewSession: () => void navigateWithMode("new-session", undefined, "replace"),
+              });
+            }
+          };
+          const stopConfig = config.subscribe(start);
+          start();
+          return () => {
+            stopConfig();
+            stopLanding?.();
+          };
+        },
+        () => {
+          plugins.start();
+          return () => plugins.dispose();
+        },
       ];
-      // Resolve first-run setup before routing: the default Chat route owns the
-      // workspace graph, which setup users would otherwise fetch and discard.
+      // SAFETY: WebKit supplies the optional handler map; the native initializer checks each callable.
+      const nativeWindow = window as Window & { webkit?: { messageHandlers?: unknown } };
+      if (nativeWindow.webkit?.messageHandlers) {
+        steps.unshift(async () => {
+          const { startNativeCapabilities } = await import("./native-startup.runtime.ts");
+          return startNativeCapabilities(context, startupLifecycle, (capabilities) => {
+            nativeConversation = capabilities.conversation;
+            nativeDeviceSettings = capabilities.deviceSettings;
+            nativeNotifications = capabilities.notifications;
+          });
+        });
+      }
       steps.push(() =>
         startModelSetupFirstRunRedirectAfterLocation({
           context,
           enabled: firstRunDefaultLanding,
           history,
-          initialLocationReady: deferInitialLocationUntilGateway
-            ? Promise.resolve(applicationLocation)
-            : initialLocationReady,
+          initialLocationReady: initialRoutingLocationReady,
+          onInitialDecision: () => resolveInitialFirstRunDecision?.(),
           ...(deferInitialLocationUntilGateway
             ? {
                 redirect: () =>
                   history.replace({
-                    ...locationForRoute("model-setup", basePath),
+                    ...locationForRoute("model-providers", basePath),
                     search: "?firstRun=1",
                   }),
-                onInitialDecision: () => resolveInitialFirstRunDecision?.(),
               }
             : {}),
         }),
       );
-      steps.push(() => {
-        void config.refresh({ skipWithoutAuthCandidate: true });
-      });
       if (startsApplicationRouter) {
-        if (initialFirstRunDecision) {
+        if (deferInitialLocationUntilGateway && initialFirstRunDecision) {
           steps.push(() => initialFirstRunDecision);
         }
         steps.push(async () => {
@@ -533,20 +738,18 @@ export function bootstrapApplication(
           if (pendingNavigation) {
             history[pendingNavigation.mode](pendingNavigation.location);
           }
-          await startApplicationRouter(router, history, basePath, context);
+          await startApplicationRouter(router, routerHistory, basePath, context);
           return stopRouter;
         });
       }
-      if (deferInitialLocationUntilGateway) {
+      if (firstRunDefaultLanding) {
         steps.push(() => {
-          // The router claims the connected Gateway session before persisted
-          // location normalization can install a competing retained Chat pane.
           startupLifecycle.trackDisposer(
             startModelSetupFirstRunRedirectAfterLocation({
               context,
               enabled: false,
               history,
-              initialLocationReady,
+              initialLocationReady: resolveInitialLocation(),
               installLocation: async (location) => {
                 const routeId = routeIdFromPath(location.pathname, basePath);
                 if (routeId) {
@@ -556,7 +759,9 @@ export function bootstrapApplication(
                 }
               },
               shouldInstallLocation: () =>
-                isDefaultChatLanding(history.location(), basePath, routeIdFromPath),
+                parsedInitialSession
+                  ? sameRouteLocation(history.location(), initialRoutingLocation)
+                  : isDefaultChatLanding(history.location(), basePath),
             }),
             (error) => {
               console.error("[openclaw] initial session location failed", error);
@@ -567,22 +772,30 @@ export function bootstrapApplication(
       return startupLifecycle.run(steps);
     },
     stop: () => {
+      stopBrowserAuthRecovery();
       startupLifecycle.stop();
+      stopWarmBootConnection?.();
+      bootRecordPersistence?.dispose();
       stopPostConnect();
+      stopForegroundBootstrap();
       connectionBootstrap.reset();
       agents.dispose();
-      channels.dispose();
+      agentSelection.dispose();
+      settingsAgentSelection.dispose();
       scopeUpgrade.dispose();
+      sidebarAttention.dispose();
       placementStartup.dispose();
       sessions.dispose();
-      workboard.dispose();
       stopConfigWriteSuspension();
+      stopUpdateToast();
+      stopBootstrapPreferences();
       runtimeConfig.dispose();
       overlays.dispose();
       theme.dispose();
       nativeChatDrafts.dispose();
+      linkReaderRouting.dispose();
+      mcpAppRouting.dispose();
       nativeLinkRouting.dispose();
-      nativeNotifications?.dispose();
       webPush.dispose();
       chatSubmissions.clear();
       chatAttachmentHandoff.dispose();

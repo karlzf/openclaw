@@ -1,5 +1,5 @@
 ---
-summary: "Node capability approvals: how nodes gain command exposure after device pairing"
+summary: "Pair a node with the Gateway and approve the commands it may run"
 read_when:
   - Implementing node pairing approvals without macOS UI
   - Adding CLI flows for approving remote nodes
@@ -7,178 +7,77 @@ read_when:
 title: "Node pairing"
 ---
 
-Node pairing has two layers, both stored on the paired device record in the
-Gateway's SQLite state database:
+A node needs two approvals before agents can use it:
 
-- **Device pairing** (role `node`) gates the `connect` handshake. See
-  [Trusted-CIDR device auto-approval](#trusted-cidr-device-auto-approval)
-  below and [Channel pairing](/channels/pairing).
-- **Node capability approval** (`node.pair.*`) gates which declared
-  capabilities/commands a connected node may expose. The Gateway is the
-  source of truth; UIs (macOS app, Control UI) are frontends that approve or
-  reject pending requests.
+1. **Device pairing** lets the device connect.
+2. **Command approval** lets the connected node expose its commands and capabilities. Until you approve them, none of its commands run.
 
-The former standalone node pairing store (`nodes/paired.json` with a per-node
-token, retired from the connect path in January 2026) is gone: gateways fold
-any remaining rows into the device records once at startup and archive the
-legacy files with a `.migrated` suffix. Legacy TCP bridge support has been
-removed.
-
-## How capability approval works
-
-1. A node connects to the Gateway WS (device pairing gates this step).
-2. The Gateway compares the declared capability/command surface with the
-   approved one; new or widened surfaces store a **pending request** on the
-   device record and emit `node.pair.requested`.
-3. You approve or reject the request (CLI or UI).
-4. Until approval, node commands stay filtered; approval exposes the declared
-   surface, subject to the normal command policy.
-
-Pending requests expire automatically **5 minutes after the node's last
-retry** — an actively reconnecting node keeps its one pending request alive
-rather than generating a fresh request (and approval prompt) per attempt.
+You can approve in the Control UI, the macOS app or the CLI. Some devices are approved [automatically](#ssh-verified-device-auto-approval-default). To pair phones and chat senders, see [Channel pairing](/channels/pairing).
 
 ## One-paste node pairing
 
-In the Control UI Devices page, open the pairing dialog, choose **Node host**,
-and copy the generated command to the device:
+In the Control UI Devices page, open the pairing dialog, choose **Node host**, and run the generated command on the device:
 
 ```bash
 openclaw node run --pair "oc-pair://<setup-code>"
 ```
 
-The setup link carries the Gateway endpoint, a short-lived single-use bootstrap
-token, and a TLS certificate pin when the Gateway directly serves a pinnable
-leaf certificate. The bootstrap token expires after 10 minutes. Explicit
-`--host`, `--port`, `--context-path`, `--tls`/`--no-tls`, and
-`--tls-fingerprint` flags override values from `--pair`.
+This approves the device and the commands it first declares, including `system.run`. The link works once and expires after 10 minutes. Flags such as `--host`, `--port`, `--context-path`, `--tls`/`--no-tls` and `--tls-fingerprint` override its values.
 
-The bootstrap token and resulting device credential are separate, like a
-short-lived Tailscale auth key and the durable device identity it admits.
-Revoking or expiring the setup link does not revoke the paired device; remove
-the device separately when needed. The link never pre-approves `system.run` or
-folder sync. Those operations still use pending approval or
-[SSH-verified device auto-approval](#ssh-verified-device-auto-approval-default).
+<Warning>
+Local [exec approvals](/tools/exec-approvals) on the node default to `full` with `ask: "off"`. If that is too broad, change them before you use a link.
+</Warning>
 
-## CLI workflow (headless friendly)
+An expired link does not remove the paired device. Remove the device separately.
+
+<a id="cli-workflow-headless-friendly" />
+
+## Pair from the CLI
+
+1. Start the node. It keeps retrying until you approve it.
+2. Approve the device on the Gateway host. Device requests expire after 5 minutes.
+
+   ```bash
+   openclaw devices list
+   openclaw devices approve <deviceRequestId>
+   ```
+
+3. When the node reconnects, approve its commands. This is a separate request with its own ID.
+
+   ```bash
+   openclaw nodes pending
+   openclaw nodes approve <nodeRequestId>
+   openclaw nodes status
+   ```
+
+If the node reports that reconnect is paused, run `openclaw node restart` on it, or stop and rerun its foreground command.
+
+Other commands:
 
 ```bash
-openclaw nodes pending
-openclaw nodes approve <requestId>
-openclaw nodes reject <requestId>
-openclaw nodes status
+openclaw nodes describe --node <idOrNameOrIp>
+openclaw nodes reject <nodeRequestId>
 openclaw nodes remove --node <id|name|ip>
 openclaw nodes rename --node <id|name|ip> --name "Living Room iPad"
 ```
 
-`nodes status` shows paired/connected nodes and their capabilities.
+## How capability approval works
 
-## API surface (gateway protocol)
+- A command runs only if the node declares it, you approved it, and [Gateway policy](/gateway/config-gateway) (`gateway.nodes.commands.allow` and `gateway.nodes.commands.deny`) permits it. The node's own [exec approvals](/tools/exec-approvals) and OS permissions also apply.
+- If a node later declares more commands, that needs a new approval. Commands you already approved keep working meanwhile.
+- Command requests do not expire. They wait until you approve or reject them, or the node no longer needs them.
+- Commands sent before approval are dropped, not queued.
+- After you remove and pair a node again, its older queued messages do not run.
 
-Events:
+The scopes you need to approve depend on the commands. See [Node pairing approvals](/gateway/operator-scopes#node-pairing-approvals).
 
-- `node.pair.requested` - emitted when a new pending request is created.
-- `node.pair.resolved` - emitted when a request is approved, rejected, or
-  expired.
-
-Methods:
-
-- `node.pair.list` - list pending and paired nodes (`operator.pairing`).
-- `node.pair.approve` - approve a pending request.
-- `node.pair.reject` - reject a pending request.
-- `node.pair.remove` - remove a paired node. This revokes the device's `node`
-  role in the paired-device store, drops the approved node surface with it, and
-  invalidates/disconnects that device's node-role sessions. A **mixed-role**
-  device (for example one that also holds `operator`) keeps its row and only
-  loses the `node` role; a node-only device row is deleted. Authz:
-  `operator.pairing` may remove non-operator node rows; a device-token caller
-  revoking its **own** node role on a mixed-role device additionally needs
-  `operator.admin`.
-- `node.rename` - rename a paired node's operator-facing display name.
-
-Removed in 2026.7: `node.pair.request` and `node.pair.verify`. Pending
-requests are created by the Gateway itself during node connects, and the
-standalone per-node token they served no longer exists; node auth is the
-device pairing token.
-
-Notes:
-
-- Reconnects with an unchanged surface reuse the pending request; repeated
-  requests refresh the stored node metadata and the latest allowlisted
-  declared command snapshot for operator visibility.
-- Operator scope levels and approval-time checks are summarized in
-  [Operator scopes](/gateway/operator-scopes).
-- `node.pair.approve` uses the pending request's declared commands to enforce
-  extra approval scopes:
-  - commandless request: `operator.pairing`
-  - ordinary command request: `operator.pairing` + `operator.write`
-  - admin-sensitive request containing `system.run`, `system.run.prepare`,
-    `system.which`, `browser.proxy`, `browser.proxy.upload.v1`, `fs.listDir`,
-    or `system.execApprovals.get/set`: `operator.pairing` + `operator.admin`
-
-Here, `fs.listDir` is the node command relayed through `node.invoke`. The
-top-level Gateway `fs.listDir` RPC needs `operator.write` for
-workspace-contained host browsing and `operator.admin` when `nodeId` is present.
-
-<Warning>
-Node pairing approval records the trusted capability surface. It does **not** pin the live node command surface per node.
-
-- Live node commands come from what the node declares on connect, filtered by
-  the gateway's global node command policy (`gateway.nodes.commands.allow` and
-  `gateway.nodes.commands.deny`).
-- Per-node `system.run` allow and ask policy lives on the node in
-  `exec.approvals.node.*`, not in the pairing record.
-
-</Warning>
-
-## Node command gating (2026.3.31+)
-
-<Warning>
-**Breaking change:** starting with `2026.3.31`, node commands are disabled until node pairing is approved. Device pairing alone is no longer enough to expose declared node commands.
-</Warning>
-
-When a node connects for the first time, pairing is requested automatically.
-Until that request is approved, all pending node commands from that node are
-filtered and will not execute. Once pairing is approved, the node's declared
-commands become available, subject to the normal command policy.
-
-This means:
-
-- Nodes that previously relied on device pairing alone to expose commands must
-  now also complete node pairing.
-- Commands queued before pairing approval are dropped, not deferred.
-
-## Node event trust boundaries (2026.3.31+)
-
-<Warning>
-**Breaking change:** node-originated runs now stay on a reduced trusted surface.
-</Warning>
-
-Node-originated summaries and related session events are restricted to the
-intended trusted surface. Notification-driven or node-triggered flows that
-previously relied on broader host or session tool access may need adjustment.
-This hardening keeps node events from escalating into host-level tool access
-beyond what the node's trust boundary permits.
-
-Durable node presence updates follow the same identity boundary: the
-`node.presence.alive` event is accepted only from authenticated node device
-sessions, and updates pairing metadata only when the device/node identity is
-already paired. A self-declared `client.id` value is not enough to write
-last-seen state.
+**Work started by a node** gets fewer tools than work you start. An agent request from a node can reply only through its session's saved channel route. To choose another recipient, use the operator `agent` or `send` method.
 
 ## Silent local pairing
 
-The Gateway treats a loopback source address as local. This includes a client
-reaching a remote loopback-only Gateway through an SSH port forward: the SSH
-server terminates the connection on the Gateway host, so the Gateway sees the
-forwarded connection as loopback. This is intentional because ordinary SSH
-access already implies local trust, including the ability to read the shared
-Gateway token.
+Connections from the Gateway host itself are approved without a prompt, including role and scope upgrades and a new node's first commands. This covers SSH tunnels to the Gateway, because anyone with SSH access to the host can already read its token. Later command changes, and nodes whose token you revoked, still need approval.
 
-By default, trusted local connections silently approve first-time device
-pairing plus role and scope upgrades. This keeps normal same-host and SSH
-tunnel reconnects convenient. Operators using shell-less, port-forward-only
-SSH keys or a multi-user Mac can require explicit approval for every device:
+If people can reach the port without a shell, or several people use the machine, require approval for every device:
 
 ```json5
 {
@@ -192,78 +91,39 @@ SSH keys or a multi-user Mac can require explicit approval for every device:
 }
 ```
 
-With this setting, new pairing requests, role upgrades, and scope upgrades use
-the normal approval flow even when the connection is local. Metadata-only
-reconnect refreshes remain automatic so routine client or OS metadata changes
-do not create approval churn.
+A local connection that carries `Forwarded`, `X-Forwarded-*` or `X-Real-IP` headers does not count as local. See [Trusted proxy auth](/gateway/trusted-proxy-auth).
+
+<a id="silent-pairing-supersede-cleanup" />
+
+Clients that start with a fresh state directory each time, such as containers, pair as a new device on every run. When one of them pairs, the Gateway removes older disconnected local pairings with the same client and name. It never removes browser, desktop app, remote or manually approved pairings. Remove those with `openclaw devices remove <deviceId>`.
 
 ## SSH-verified device auto-approval (default)
 
-First-time `role: node` device pairing from a private/CGNAT address is
-auto-approved when the gateway can **prove machine ownership over SSH**: it
-connects back to the pairing host (`BatchMode`, `StrictHostKeyChecking=yes`),
-runs `openclaw node identity --json` there, and approves only when the remote
-device id and public key match the pending request exactly. The key match is
-what makes this safe: reachability alone never approves, so NAT co-tenants,
-other users on a shared host, and LAN spoofing all fall through to the normal
-prompt.
+When a new node connects from a private address, the Gateway connects back to it over SSH and runs `openclaw node identity --json`. If the device key matches, both the device and its first commands are approved. Later command changes still need approval.
 
-Enabled by default. Requirements for it to fire:
+This works when:
 
-- The gateway process user (or `sshVerify.user`) can SSH to the node host
-  non-interactively (keys/agent; Tailscale SSH works too), and the host key is
-  already trusted.
-- `openclaw` resolves on the remote `PATH` for non-interactive `sh -lc`.
-- The connecting IP is a direct (non-proxied, non-loopback) private, ULA,
-  link-local, or CGNAT address, or matches `sshVerify.cidrs` when set.
-- Same eligibility floor as trusted-CIDR approval: fresh scopeless node
-  pairing only; upgrades, browsers, Control UI, and WebChat always prompt.
+- The Gateway's OS user, or `sshVerify.user`, can SSH to the node without a prompt, and the host key is already trusted.
+- `openclaw` is on the remote `PATH` for non-interactive `sh -lc`.
+- The node connects directly from a private, link-local or CGNAT address, or from `sshVerify.cidrs` when set.
 
-While a probe is running, the node client is told to keep retrying
-(`wait_then_retry`) instead of pausing for manual approval; if the probe
-fails, the next attempt falls back to the normal prompt flow. Failed targets
-get a short cooldown (5 minutes after a key mismatch).
+If the check fails, approve the node by hand. After a key mismatch, the Gateway waits 5 minutes before it checks that host again.
 
-Approved devices record `approvedVia: "ssh-verified"` and their first declared
-capability surface is approved in the same step — the key match already proves
-the node runs under the operator's account on a machine they own, which is the
-same claim a manual capability approval asserts. Later surface upgrades still
-prompt.
+Settings under `gateway.nodes.pairing` apply without a restart:
 
-Harden or disable:
-
-```json5
-{
-  gateway: {
-    nodes: {
-      pairing: {
-        // Disable entirely:
-        sshVerify: false,
-        // ...or scope/tune the probe:
-        // sshVerify: { user: "me", identity: "~/.ssh/probe", timeoutMs: 7000, cidrs: ["10.0.0.0/8"] },
-      },
-    },
-  },
-}
-```
-
-## Auto-approval (macOS app)
-
-The macOS app can attempt a **silent approval** of node capability requests
-when:
-
-- the request is marked `silent` (the gateway marks the first capability
-  surface silent when device pairing was approved non-interactively), and
-- the app can verify an SSH connection to the gateway host using the same
-  user.
-
-If silent approval fails, it falls back to the normal Approve/Reject prompt.
+| Key                   | Type              | Default           | Description                                   |
+| --------------------- | ----------------- | ----------------- | --------------------------------------------- |
+| `autoApproveLocal`    | boolean           | `true`            | Approve connections from the Gateway host     |
+| `autoApproveCidrs`    | string[]          | unset             | Approve new node devices from these addresses |
+| `sshVerify`           | boolean or object | on                | `false` turns the SSH check off               |
+| `sshVerify.user`      | string            | Gateway's OS user | SSH user                                      |
+| `sshVerify.identity`  | string            | SSH default       | Path to an SSH key                            |
+| `sshVerify.timeoutMs` | number            | `7000`            | Timeout for the check                         |
+| `sshVerify.cidrs`     | string[]          | private ranges    | Addresses to check                            |
 
 ## Trusted-CIDR device auto-approval
 
-WS device pairing for `role: node` stays manual by default. For private node
-networks where the Gateway already trusts the network path, operators can opt
-in with explicit CIDRs or exact IPs:
+To approve new node devices from a network you trust, list its addresses:
 
 ```json5
 {
@@ -277,111 +137,76 @@ in with explicit CIDRs or exact IPs:
 }
 ```
 
-Security boundary:
-
-- Disabled when `gateway.nodes.pairing.autoApproveCidrs` is unset.
-- No blanket LAN or private-network auto-approve mode exists; SSH-verified
-  auto-approval (above) requires a cryptographic device-key match, never
-  network locality alone.
-- Only a fresh `role: node` device pairing request with no requested scopes is
-  eligible.
-- Operator, browser, Control UI, and WebChat clients stay manual.
-- Role, scope, metadata, and public-key upgrades stay manual.
-- Same-host loopback trusted-proxy header paths are not eligible, because that
-  path can be spoofed by local callers.
-
-## Silent pairing supersede cleanup
-
-Non-interactive approvals record their provenance on the paired-device row:
-same-host local policy approvals as `silent`, trusted-CIDR node approvals as
-`trusted-cidr`, SSH-verified node approvals as `ssh-verified`. Clients whose state directory is ephemeral (temporary homes,
-containers, per-run sandboxes) mint a fresh device keypair per run, and every
-run silently re-pairs as a brand-new device — without cleanup the paired list
-grows one stale row per run.
-
-When the Gateway silently approves a **local** device pairing, it retires
-older `silent`-approved records that belong to the same client cluster
-(matching `clientId`, `clientMode`, and display name) and are not currently
-connected. Local clients run on the gateway host itself, so the cluster key
-cannot match a different machine. Retired rows lose their tokens immediately;
-any matching legacy node pairing entry is cleared and a `node.pair.resolved`
-removal event is broadcast.
-
-Boundaries:
-
-- Only records whose latest approval was same-host local (`silent`) are
-  eligible, as trigger and as target. Trusted-CIDR and SSH-verified pairings
-  cross hosts where display metadata is not a machine identity, so they are
-  never removed automatically — use the Control UI cleanup or
-  `openclaw nodes remove` for those.
-- Owner-approved and QR/setup-code (bootstrap) pairings are never removed
-  automatically. Records approved before provenance existed stay protected,
-  even after a later silent re-approval of the same device id.
-- Currently connected devices are skipped, so concurrent local sessions with
-  separate state directories keep their tokens while live. Records approved
-  within the last minute are also skipped, so simultaneous pairing handshakes
-  cannot retire each other before their connections register.
-- Affected clients are local by construction, so they re-pair silently on
-  their next connection.
+This approves only the device. Approve its commands with `openclaw nodes approve`. Operator and browser clients, and any later role or scope change, still need manual approval.
 
 ## Metadata-upgrade auto-approval
 
-When an already-paired device reconnects with only non-sensitive metadata
-changes (for example display name or client platform hints), OpenClaw treats
-that as a `metadata-upgrade`. Silent auto-approval is narrow: it applies only
-to trusted non-browser local reconnects that already proved possession of
-local or shared credentials, including same-host native app reconnects after
-OS version metadata changes. Browser/Control UI clients and remote clients
-still use the explicit re-approval flow. Scope upgrades (read to
-write/admin) and public key changes are **not** eligible for
-metadata-upgrade auto-approval; they stay explicit re-approval requests.
+When a paired device on the Gateway host reconnects with a new display name or OS version, the change is accepted without a prompt. This also holds with `autoApproveLocal: false`, except for browsers.
 
-## QR pairing helpers
+Remote browsers, and browsers signed in with a device token, Tailscale or a trusted proxy, need approval for such changes.
 
-`/pair qr` renders the pairing payload as structured media so mobile and
-browser clients can scan it directly.
+<a id="auto-approval-macos-app" />
 
-Deleting a device also sweeps any stale pending pairing requests for that
-device id, so `nodes pending` does not show orphaned rows after a revoke.
+## Manual approval (macOS app)
 
-## Locality and forwarded headers
+The macOS app shows node and device requests in one panel with the name, platform, address and requested access. Command execution and admin access are highlighted. Expand **Details** for the rest.
 
-Gateway pairing treats a connection as loopback only when both the raw socket
-and any upstream proxy evidence agree. If a request arrives on loopback but
-carries `Forwarded`, any `X-Forwarded-*`, or `X-Real-IP` header evidence, that
-forwarded-header evidence disqualifies the loopback locality claim, and the
-pairing path requires explicit approval instead of silently treating the
-request as a same-host connect. See
-[Trusted Proxy Auth](/gateway/trusted-proxy-auth) for the equivalent rule on
-operator auth.
+- **Approve Node** approves the node's commands. **Command-Return** does the same when one request is shown.
+- **Approve All** and **Reject All** cover only the requests you can see.
+- **Not Now** or **Escape** hides the panel. The requests stay open.
+
+The app approves a node's first commands by itself when the device was paired without a prompt and the app can SSH to the Gateway host as the same user.
+
+<a id="qr-pairing-helpers" />
+
+## Pair with a QR code
+
+`/pair qr` shows a pairing code to scan. The code is not saved. After you reload or reconnect the Control UI, run `/pair qr` again.
+
+## OpenClaw ID nodes (Labs)
+
+An OpenClaw ID invitation replaces both manual approvals. For setup, see [OpenClaw ID nodes](/gateway/remote#openclaw-id-nodes-labs).
+
+The owner must compare the full code (eight characters for v2, six digits for v1) and approve the node's name, platform, commands and capabilities. The node's first connection is then paired automatically, once. Anything beyond what the owner approved needs normal command approval.
+
+- After `openclaw nodes remove`, the same key needs manual approval. So does a second device with the same key.
+- Removing or revoking the node's OpenClaw ID key disconnects it and deletes its node pairing. A new invitation for that key pairs automatically again.
+
+### Gateway API for owner clients
+
+| Step                       | Call                                                                                                                                                                            |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Register an invitation     | `openclawId.authority`, action `register_node_invite`, with `{cap, proofKey}` (base64url). Tunnel clients can use `POST /_openclaw-id/v1/node-invites` with `{cap, proof_key}`. |
+| Approve, remove or deny    | `openclawId.authority`, action `submit`, with an owner-signed `MembershipChange`: `add_node`, `remove_node` or `deny_invite`.                                                   |
+| List nodes and invitations | `openclawId.people`. `link.nodes` has the admitted nodes. `link.nodeInvites` has the pending ones with `verificationCode`, `peerKey`, `requestedAt` and `decideBy`.             |
+| Watch for changes          | Fetch the list again on the `openclawId.people.changed` event. Never submit an approval because of an event.                                                                    |
+
+The registration response has `discoveryUrl` (or null) and `version`. Include the `--discovery-url` flag in the commands you show. Never send the join link itself to the Gateway; it contains a secret.
+
+## API surface (gateway protocol)
+
+| Method              | Use                                                                                                                                                                                 |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `node.pair.list`    | List pending and paired nodes. Needs `operator.pairing`.                                                                                                                            |
+| `node.pair.approve` | Approve a request. [Scopes](/gateway/operator-scopes#node-pairing-approvals) depend on its commands.                                                                                |
+| `node.pair.reject`  | Reject a request.                                                                                                                                                                   |
+| `node.pair.remove`  | Remove the node role and disconnect it. A device that is also an operator keeps that role. Needs `operator.pairing`, plus `operator.admin` when a device removes its own node role. |
+| `node.rename`       | Change the display name.                                                                                                                                                            |
+| `node.update`       | Ask a connected node to update itself. Needs `operator.pairing`.                                                                                                                    |
+
+Events: `node.pair.requested` when a request is created, and `node.pair.resolved` when it is approved, rejected or cleared.
+
+`node.presence.alive` updates last-seen data only for authenticated, paired nodes.
 
 ## Storage (local, private)
 
-Pairing state lives on the paired device records in the shared SQLite state
-database under the Gateway state directory (default `~/.openclaw`):
+Pairings and device tokens are in `~/.openclaw/state/openclaw.sqlite`, or under `OPENCLAW_STATE_DIR` when set. Protect this file; it contains secrets. Rotate a device token with `openclaw devices rotate`.
 
-- `~/.openclaw/state/openclaw.sqlite` (paired devices with device auth,
-  approved node surfaces, pending surface requests, pending device pairing
-  requests, and bootstrap tokens)
-
-If you override `OPENCLAW_STATE_DIR`, the database moves with it. Gateways
-upgraded from releases with JSON stores import them at startup and leave
-`devices/*.json.migrated` and `nodes/*.json.migrated` archives behind.
-
-Security notes:
-
-- Device tokens are secrets; treat the state database as sensitive.
-- Rotating a device token uses `openclaw devices rotate` /
-  `device.token.rotate`.
-
-## Transport behavior
-
-- The transport is **stateless**; it does not store membership.
-- If the Gateway is offline or pairing is disabled, nodes cannot pair.
-- In remote mode, pairing happens against the remote Gateway's store.
+To import pairings from an older release, stop the Gateway and run `openclaw doctor --fix`. Upgrade the Gateway and every CLI that uses the same state directory together, because older versions delete waiting command requests after 5 minutes.
 
 ## Related
 
 - [Channel pairing](/channels/pairing)
+- [Gateway protocol auth](/gateway/protocol/auth) — the wire contract for device identity, pairing signatures, and device tokens
 - [Nodes CLI](/cli/nodes)
 - [Devices CLI](/cli/devices)

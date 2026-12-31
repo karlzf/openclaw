@@ -1,7 +1,11 @@
 {
   "id": "pixverse",
+  "categories": ["media"],
   "name": "PixVerse",
   "description": "OpenClaw PixVerse video generation provider plugin.",
+  "homepage": "https://platform.pixverse.ai/",
+  "privacyPolicyUrl": "https://pixverse.ai/en/pixverse-platform-privacy-policy",
+  "termsOfServiceUrl": "https://pixverse.ai/en/pixverse-platform-terms-of-service",
   "activation": {
     "onStartup": false
   },

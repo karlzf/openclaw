@@ -7,45 +7,67 @@ title: "CLI automation"
 sidebarTitle: "CLI automation"
 ---
 
-Use `openclaw onboard --non-interactive` to script setup. It requires `--accept-risk`: non-interactive setup can write credentials and daemon config without a confirmation prompt, so the flag is the explicit risk acknowledgement.
+Use `openclaw onboard --non-interactive` to script setup. It requires `--accept-risk`, because it can write credentials and service config without asking.
 
-Each command can install a managed Gateway with `--install-daemon`, require an already-running compatible Gateway by omitting daemon flags, explicitly leave the Gateway stopped with `--skip-daemon`, or use `--skip-health` for config-only setup. The explicit skip still probes for an existing Gateway and reports whether one is reachable, but an absent listener is informational rather than a setup failure.
+| Flag               | Effect on the Gateway                                               |
+| ------------------ | ------------------------------------------------------------------- |
+| `--install-daemon` | Installs and starts the Gateway service.                            |
+| `--skip-daemon`    | Leaves the Gateway stopped. Setup succeeds even if none is running. |
+| `--skip-health`    | Writes config only.                                                 |
+| none of these      | Needs a compatible Gateway that is already running.                 |
 
 <Note>
 `--json` does not imply non-interactive mode. Pass `--non-interactive --accept-risk` explicitly for scripts.
 </Note>
 
+## Retry a failed run
+
+A run that is not installing a daemon and finds no Gateway answering prints a
+`Fix:` line naming `--install-daemon` and `--skip-health`. Retry with the same
+command you started with, drop the options that a second run would apply again,
+and pick the retry path you want:
+
+| Drop                       | Why a second run must not repeat it                                                                                                                                                                                                               |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--reset`, `--reset-scope` | Reset runs before the health check, so the config you just wrote is already saved. A second reset clears it again, `config+creds+sessions` (the default scope) also deletes session history, and `--reset-scope full` also removes the workspace. |
+| `--team`                   | The first run already created the roster. A second run stops with `An agent roster already exists`.                                                                                                                                               |
+
+- **Config only:** remove `--install-daemon` and add `--skip-health`. Leaving a
+  daemon opt-out (`--skip-daemon` or `--no-install-daemon`, which behave the
+  same) also keeps the service off. `--skip-health` writes config and reports
+  success without checking that the Gateway is reachable, so use it only when
+  you mean to skip that check.
+- **Install the Gateway service:** remove both daemon opt-outs, `--skip-daemon`
+  and `--no-install-daemon`, then pass `--install-daemon`. `--skip-daemon` always
+  wins over `--install-daemon`, and `--no-install-daemon` cancels it when it
+  comes last, so a retry that keeps either may not install the service.
+
+The `Fix:` line is for text output. With `--json`, a run where a daemon opt-out
+won, nothing is listening, and the Gateway probe still ran (`--skip-health` not
+passed) exits with `ok: true` and `gateway.reachable: false` and prints no retry
+hint. A `--skip-health` run does not probe the Gateway, so its success output
+omits `gateway.reachable`; a failed JSON run puts recovery text in its `hints`
+array when available.
+
+If the hint points at service diagnostics instead, such as
+`openclaw gateway status --deep`, the daemon install was attempted rather than
+skipped. Run that diagnostic and address what it reports, such as a startup or
+configuration error, before deciding whether to retry the service install path.
+
 ## Review required plugins
 
-Non-interactive onboarding cannot accept new external plugin capabilities.
-`--accept-risk` acknowledges onboarding risk only; it does not grant plugin
-consent. Before automating a setup that needs an external provider or runtime,
-review that plugin's source and declared capabilities, then preinstall it with
-explicit consent. For OpenAI setup, install the official Codex runtime:
+Bundled and official plugins need no consent during setup. Third-party plugins
+do, and `--accept-risk` does not give it. Review the plugin's source and
+capabilities, then install it before you run onboarding:
 
 ```bash
-# After reviewing the plugin and its declared capabilities:
-openclaw plugins install codex --accept-capabilities
+openclaw plugins install <plugin-spec> --accept-capabilities
 ```
 
-The `codex` selector lets OpenClaw's official catalog choose the runtime package.
-Then run your onboarding command below. If onboarding reports a required plugin
-capability review, review and install the named plugin and rerun the same
-command. For an already-installed plugin that needs approval to enable it, use
-`openclaw plugins enable <plugin-id> --accept-capabilities`.
-
-External channel plugins need the same preparation before scripted
-`openclaw channels add`; for example, after reviewing Discord:
-
-```bash
-openclaw plugins install discord --accept-capabilities
-openclaw channels add --channel discord --token "$DISCORD_BOT_TOKEN"
-```
-
-Bundled plugins are exempt. Consent applies to the reviewed plugin operation,
-not every subsequent install. See
-[Capability consent](/plugins/manage-plugins#capability-consent) for artifact
-review, enablement, and update rules.
+If onboarding stops for a plugin review, do the same for the named plugin and
+rerun the command. For a plugin that is installed but not enabled, use
+`openclaw plugins enable <plugin-id> --accept-capabilities`. See
+[Capability consent](/plugins/manage-plugins#capability-consent).
 
 ## Baseline non-interactive example
 
@@ -64,11 +86,15 @@ openclaw onboard --non-interactive --accept-risk \
 
 Add `--json` for a machine-readable summary.
 
-- `--gateway-port` defaults to `18789`; only pass it to override.
+- `--gateway-port` defaults to `18789`. Only pass it to override that default.
+- Local onboarding generates a Gateway secret in token mode by default and
+  preserves existing password mode. Use `--gateway-auth password` with
+  `--gateway-password <value>` to supply a password explicitly; the password flag
+  also selects password mode on its own. Tailscale Funnel requires password mode.
 - `--skip-bootstrap` skips creating default workspace files, for automation that pre-seeds its own workspace.
-- `--secret-input-mode ref` stores new credentials as env-backed references (`{ source: "env", provider: "default", id: "<ENV_VAR>" }`); set the provider env var when adding a credential or passing an inline key flag. Existing resolvable named profiles and their `env`, `file`, `exec`, or `store` references are reused unchanged, without a new credential write or additional provider env var. Existing plaintext is not migrated; run `openclaw secrets configure --apply`, then `openclaw secrets audit --check`. See [Secrets management](/gateway/secrets).
-- The gateway token follows the same mode. Setup generates that value itself, so reference mode has no env var to point at unless you supply one: with `OPENCLAW_GATEWAY_TOKEN` exported, `gateway.auth.token` becomes an `env` ref to it; otherwise the token goes into the SQLite secret store as `OPENCLAW_GATEWAY_TOKEN` and config keeps a `store` ref. Either way `openclaw.json` holds no plaintext gateway token. Inspect the entry with `openclaw secrets store list`.
-- In reference mode, explicit `--gateway-password` and `--remote-password` must match `OPENCLAW_GATEWAY_PASSWORD`, and `--remote-token` must match `OPENCLAW_GATEWAY_TOKEN`. Missing or mismatched environment values fail before setup changes state; matching credentials are stored as env SecretRefs.
+- `--secret-input-mode ref` stores new credentials as env-backed references, in the form `{ source: "env", provider: "default", id: "<ENV_VAR>" }`. Set the provider env var first. Existing references are reused. Existing plaintext is not migrated; to move it, run `openclaw secrets configure --apply`, then `openclaw secrets audit --check`. See [Secrets management](/gateway/secrets).
+- In reference mode, `openclaw.json` holds no plaintext gateway token. If `OPENCLAW_GATEWAY_TOKEN` is exported, config refers to that variable. Otherwise setup generates a token and saves it in the secret store; see it with `openclaw secrets store list`.
+- In reference mode, explicit `--gateway-password` and `--remote-password` must match `OPENCLAW_GATEWAY_PASSWORD`. `--remote-token` must match `OPENCLAW_GATEWAY_TOKEN`. Otherwise setup fails before it changes anything.
 
 ```bash
 openclaw onboard --non-interactive --accept-risk --skip-health \
@@ -189,6 +215,8 @@ openclaw onboard --non-interactive --accept-risk --skip-health \
 
     `--custom-api-key` is optional; some endpoints do not require auth. If omitted, onboarding checks `CUSTOM_API_KEY` in env. `--custom-provider-id` is optional and auto-derived from the base URL when omitted. `--custom-compatibility` defaults to `openai` (other values: `openai-responses`, `anthropic`).
 
+    For `openai` or `openai-responses`, omit `--custom-model-id` to save the models discovered from `/v1/models` and use the first as the default. Supplying the flag skips discovery. If discovery fails or finds no usable models, rerun with an explicit ID. The `anthropic` example above requires an explicit model ID.
+
     OpenClaw infers image-input support from known vision model-id patterns (`gpt-4o`, `claude-3/4`, `gemini`, `-vl`/`vision` suffixes, and similar). Add `--custom-image-input` to force it on for an unrecognized vision model, or `--custom-text-input` to force text-only.
 
     Ref-mode variant, storing `apiKey` as `{ source: "env", provider: "default", id: "CUSTOM_API_KEY" }`:
@@ -214,12 +242,12 @@ Anthropic setup-token auth remains supported, but OpenClaw prefers Claude CLI re
 
 ## Add another agent
 
-`openclaw agents add <name>` creates a separate agent with its own workspace, sessions, and auth profiles. Running it without `--workspace` (and no other flags) launches the interactive wizard; passing any of `--workspace`, `--model`, `--agent-dir`, `--bind`, or `--non-interactive` runs it non-interactively and then requires `--workspace`.
+`openclaw agents add <name>` creates a separate agent with its own workspace, sessions, and auth profiles. Without flags it starts the interactive wizard. With `--workspace`, `--model`, `--agent-dir`, `--bind`, or `--non-interactive`, it runs non-interactively and requires `--workspace`.
 
 ```bash
 openclaw agents add work \
   --workspace ~/.openclaw/workspace-work \
-  --model openai/gpt-5.6-sol \
+  --model openai/gpt-6-astra \
   --bind whatsapp:biz \
   --non-interactive \
   --json
@@ -236,12 +264,11 @@ Notes:
 
 - Default workspace (when `--workspace` is omitted in the interactive wizard): `~/.openclaw/workspace-<agentId>`.
 - `--bind <channel[:accountId]>` is repeatable; add bindings to route inbound messages to the new agent (the wizard can also do this interactively).
-- The agent name is normalized to a valid agent id. `main` is allowed, but an
-  existing named installation may require `openclaw doctor --fix` to finish
-  legacy-session and shared-auth ownership migrations before creating it.
+- The agent name is normalized to a valid agent id. If creating `main` fails on an
+  existing installation, run `openclaw doctor --fix` first.
 
 ## Related docs
 
-- Onboarding hub: [Onboarding (CLI)](/start/wizard)
+- Onboarding hub: [Onboarding](/start/onboarding#cli-onboarding)
 - Full reference: [CLI Setup Reference](/start/wizard-cli-reference)
 - Command reference: [`openclaw onboard`](/cli/onboard)

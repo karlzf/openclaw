@@ -1,4 +1,3 @@
-// Mattermost plugin module shares monitor-scoped runtime dependencies.
 import type { getMattermostRuntime } from "../runtime.js";
 import type { ResolvedMattermostAccount } from "./accounts.js";
 import type { MattermostClient } from "./client.js";
@@ -14,6 +13,7 @@ export type MattermostMonitorContext = {
   core: ReturnType<typeof getMattermostRuntime>;
   runtime: RuntimeEnv;
   cfg: OpenClawConfig;
+  readConfig?: () => OpenClawConfig;
   account: ResolvedMattermostAccount;
   client: MattermostClient;
   pairing: ReturnType<typeof createChannelPairingController>;

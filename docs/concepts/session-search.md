@@ -3,48 +3,88 @@ summary: "Search past session transcripts and reopen the matching context"
 title: "Session search"
 read_when:
   - You need to find something discussed in an earlier session
-  - You want to understand session search privacy or indexing
+  - You want to understand session search privacy or limits
 ---
 
 # Session search
 
-`sessions_search` searches the user and assistant text in visible past sessions. Each result
-includes a `sessionKey`, timestamp, role, and a short matching excerpt. Pass the returned
-`sessionKey` to `sessions_history` when you need the surrounding conversation.
+Session search finds exact words in past conversations. Agents use the
+`sessions_search` tool. You use the command palette or the Threads page in the
+Control UI.
 
-## Visibility and output
+Only user and assistant text is searchable. Tool results, reasoning, and images are
+not. New messages are searchable at once.
 
-Search uses the same configured session visibility rules as `sessions_history`. The default
-`tools.sessions.visibility: "agent"` permits unsandboxed callers to search all sessions belonging to
-their agent, including other users' conversations in shared-agent deployments. Set explicit `tree`
-or `self`, or use separate agents, when callers need a narrower trust boundary. Per-peer DM routing
-separates conversation context but does not restrict session-tool visibility.
+For meaning-based recall and saved memory files, use
+[`memory_search`](/concepts/memory-search) instead. Its
+[experimental session-memory corpus](/concepts/memory-search#session-memory-search)
+covers transcripts too.
 
-Results outside the caller's effective visibility scope are removed before result limits are
-applied. Sandboxed agents remain limited to sessions they spawned when spawned-session visibility
-is enabled. Incognito sessions remain excluded; ordinary cross-agent access requires `all` plus
-agent-to-agent policy.
+## Agent search
 
-Excerpts are redacted before they return to the model. Results are also bounded by count, excerpt
-length, and total response size.
+Each result has a `sessionKey`, `messageId`, `sessionId`, timestamp, role, and short
+excerpt. Pass the three IDs to `sessions_history` to reopen the conversation at that
+message, even if the session was reset since. Use `limit` to set how many messages
+surround it, and do not pass `offset`. If the message no longer exists, the history is
+empty.
 
-## Index lifecycle
+| Limit           | Value                                      |
+| --------------- | ------------------------------------------ |
+| Query length    | 4,096 UTF-16 code units; must contain text |
+| Hits per search | 25                                         |
+| Excerpt         | 300 UTF-16 code units                      |
+| Total result    | 32 KiB                                     |
+| Time            | 90 seconds                                 |
 
-OpenClaw stores a full-text index next to the transcript rows in each agent's SQLite database.
-New user and assistant messages are indexed in the same transaction that persists them, so the
-index never lags live conversations; tool results, reasoning blocks, and images are excluded.
-Only the transcript's active branch is searchable.
+- Query words are literal text. Punctuation is not query syntax.
+- Pass `sessionKey` to search one session.
+- A search without `sessionKey` can match the question you just asked. If all hits come from the current session, use more distinctive words, or find the session with `sessions_list`.
+- If the search times out, narrow it. A timeout does not mean that nothing matches.
+- `indexing: true`, or a completeness warning, means that results may be incomplete. Retry shortly.
 
-Transcripts that predate the index (for example, sessions imported by `openclaw doctor`) and
-sessions whose active branch was rewound are reindexed by a background reconciliation that starts
-with the next search. A response with `indexing: true` can therefore be incomplete; retry after
-indexing finishes. Deleting a session removes its index entries in the same transaction.
+<a id="visibility-and-output" />
 
-Search currently uses SQLite's Unicode word tokenizer with diacritic removal. Trigram tokenization
-for CJK substring matching is a future improvement.
+## Visibility
 
-## Session search vs. memory search
+Search follows the same rules as `sessions_history`.
 
-Use `sessions_search` for exact words or phrases from raw session transcripts. Use
-[`memory_search`](/concepts/memory-search) for durable memory files and semantic recall. The
-experimental session-memory corpus is the semantic complement to this exact transcript search.
+<Warning>
+By default (`tools.sessions.visibility: "all"`), an unsandboxed agent can search
+sessions of every agent on the Gateway, including other people's conversations.
+Excerpts are not masked and can contain credentials.
+</Warning>
+
+- Set `tools.sessions.visibility` to `agent`, `tree`, or `self` to narrow the scope. See [Visibility](/concepts/session-tool#visibility).
+- Set `tools.agentToAgent.enabled: false` to block ordinary cross-agent access, or use `tools.agentToAgent.allow` to limit agent pairs. Subagent and ACP sessions that the agent started stay reachable under `tree` or `all`.
+- Separate sessions per DM sender do not limit what the tools can see.
+- Sandboxed agents see only the sessions they started, when spawned-session visibility is enabled.
+- Incognito sessions are never searchable.
+
+## Control UI search
+
+- Message search covers the newest 2,000 matching messages in each agent's store. If you see **More matches may exist. Refine your search.**, add a distinctive word or narrow the session filters.
+- The last word matches as a prefix: `session communi` finds **session communication**. The `sessions_search` tool matches whole words only.
+- Title search ignores punctuation, so `per session communi` finds **Per-session communication controls**.
+- In the command palette, exact titles come first, followed by the newest match. When the list is full, one older, shorter title can appear next.
+- If no active chat or message matches, the command palette checks a limited set of titles and excerpts for partial words and common typos. Try `court dep` for **courtyard deposit** or `tram deposit` for words in separate messages in the same chat. Select an excerpt to open that message.
+- The command palette includes sessions that an agent created and that you put in a sidebar group. It leaves out ungrouped spawned sessions and subagent runs.
+- Archived transcripts in cold storage are not searched. Open the session to restore it and make it searchable.
+
+<a id="index-lifecycle" />
+
+## Languages and databases
+
+Accents are ignored. When a Chinese, Japanese, or Korean query finds no whole-word
+match, OpenClaw retries it as literal text.
+
+Imported and rewound sessions are indexed in the background, starting with your next
+search.
+
+Ranking can differ between SQLite and PostgreSQL. See
+[PostgreSQL search](/gateway/postgresql#search-on-postgresql) for the required
+extensions.
+
+## Related
+
+- [Session tools](/concepts/session-tool)
+- [Memory search](/concepts/memory-search)

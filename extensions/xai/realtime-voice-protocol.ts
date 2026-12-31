@@ -2,23 +2,18 @@ import { randomUUID } from "node:crypto";
 import type {
   RealtimeVoiceAudioFormat,
   RealtimeVoiceBargeInOptions,
-  RealtimeVoiceSessionConnection,
+  RealtimeVoicePlaybackItem,
   RealtimeVoiceToolResultOptions,
 } from "openclaw/plugin-sdk/realtime-voice";
 import {
   REALTIME_VOICE_AUDIO_FORMAT_G711_ULAW_8KHZ,
   realtimeVoiceAudioDurationMs,
   toOpenAICompatibleRealtimeAudioFormat,
-} from "openclaw/plugin-sdk/realtime-voice";
+} from "openclaw/plugin-sdk/realtime-voice-provider";
 import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { XAI_REALTIME_CONVERSATION_DEFAULTS } from "./model-profiles/realtime-conversation.generated.js";
 import {
-  XAI_REALTIME_DEFAULT_PREFIX_PADDING_MS,
-  XAI_REALTIME_DEFAULT_SILENCE_DURATION_MS,
-  XAI_REALTIME_DEFAULT_VAD_THRESHOLD,
-  XAI_REALTIME_INPUT_TRANSCRIPTION_MODEL,
   XAI_REALTIME_MAX_PENDING_PLAYBACK_MARKS,
-  serializeXaiRealtimeToolResult,
-  type XaiRealtimeEvent,
   type XaiRealtimeSessionUpdate,
   type XaiRealtimeVoiceBridgeConfig,
 } from "./realtime-voice-config.js";
@@ -38,7 +33,6 @@ export abstract class XaiRealtimeVoiceProtocol {
   protected responseCreateInFlight = false;
   protected responseCancelInFlight = false;
   protected responseCreatePending = false;
-  protected continuingToolCallIds = new Set<string>();
   protected pendingToolCallIds = new Set<string>();
   protected latestMediaTimestamp = 0;
   protected assistantAudioItem: XaiAssistantAudioItem | null = null;
@@ -67,13 +61,9 @@ export abstract class XaiRealtimeVoiceProtocol {
 
   protected submitToolResultNow(
     callId: string,
-    result: unknown,
+    output: string,
     options?: RealtimeVoiceToolResultOptions,
   ): void {
-    if (options?.willContinue === true) {
-      return;
-    }
-    const output = serializeXaiRealtimeToolResult(result);
     this.sendEvent({
       type: "conversation.item.create",
       item: {
@@ -83,10 +73,9 @@ export abstract class XaiRealtimeVoiceProtocol {
       },
     });
     this.pendingToolResultAcks.add(callId);
-    this.continuingToolCallIds.delete(callId);
     this.pendingToolCallIds.delete(callId);
     if (options?.suppressResponse !== true) {
-      this.flushPendingResponseCreateAfterToolResults();
+      this.requestResponseCreate();
     }
   }
 
@@ -109,36 +98,11 @@ export abstract class XaiRealtimeVoiceProtocol {
   }
 
   handleBargeIn(options?: RealtimeVoiceBargeInOptions): void {
-    const assistantAudioItem = this.assistantAudioItem;
-    const shouldInterruptProvider =
-      assistantAudioItem !== null &&
-      (this.responseActive || this.markQueue.length > 0 || options?.audioPlaybackActive === true);
-    const audioEndMs = shouldInterruptProvider ? this.audioEndMs(assistantAudioItem) : null;
-    if (this.responseActive && !this.responseCancelInFlight) {
-      this.sendEvent({ type: "response.cancel" }, "reason=barge-in");
-      this.responseCancelInFlight = true;
-    }
-    if (shouldInterruptProvider && audioEndMs !== null) {
-      this.truncateAssistantAudio(assistantAudioItem, "barge-in", audioEndMs);
-      this.config.onClearAudio("barge-in");
-      this.markQueue = [];
-      this.assistantAudioItem = null;
-      return;
-    }
-    this.config.onClearAudio("barge-in");
-    this.markQueue = [];
+    this.interruptPlayback("barge-in", options);
   }
 
   protected handleServerVadBargeIn(): void {
-    // xAI owns server-VAD cancellation, but only the relay knows how much
-    // queued audio actually played. Trim provider history to that boundary.
-    const assistantAudioItem = this.assistantAudioItem;
-    if (assistantAudioItem !== null && this.markQueue.length > 0) {
-      this.truncateAssistantAudio(assistantAudioItem, "server-vad-barge-in");
-    }
-    this.config.onClearAudio("barge-in");
-    this.markQueue = [];
-    this.assistantAudioItem = null;
+    this.interruptPlayback("server-vad-barge-in");
   }
 
   private audioEndMs(item: XaiAssistantAudioItem): number {
@@ -147,41 +111,69 @@ export abstract class XaiRealtimeVoiceProtocol {
     return Math.min(producedAudioMs, playbackAudioMs);
   }
 
-  private truncateAssistantAudio(
-    item: XaiAssistantAudioItem,
+  private interruptPlayback(
     reason: "barge-in" | "server-vad-barge-in",
-    audioEndMs = this.audioEndMs(item),
+    options?: RealtimeVoiceBargeInOptions,
   ): void {
-    this.sendEvent(
-      {
-        type: "conversation.item.truncate",
-        item_id: item.itemId,
-        content_index: 0,
-        audio_end_ms: audioEndMs,
-      },
-      `reason=${reason} audioEndMs=${audioEndMs}`,
-    );
+    const item = this.assistantAudioItem;
+    const hasLegacyPlayback =
+      this.markQueue.length > 0 ||
+      (reason === "barge-in" && (this.responseActive || options?.audioPlaybackActive === true));
+    const playbackState: readonly RealtimeVoicePlaybackItem[] = this.config.getPlaybackState
+      ? this.config.getPlaybackState()
+      : item && hasLegacyPlayback
+        ? [{ itemId: item.itemId, audioEndMs: this.audioEndMs(item) }]
+        : [];
+    const playbackItems = playbackState.map(({ itemId, audioEndMs }) => ({ itemId, audioEndMs }));
+    const cancelResponse =
+      reason === "barge-in" &&
+      (this.responseActive || this.responseCreateInFlight || playbackItems.length > 0) &&
+      !this.responseCancelInFlight;
+    this.markQueue = [];
+    this.assistantAudioItem = null;
+    if (this.responseActive || this.responseCreateInFlight) {
+      this.responseCancelInFlight = true;
+    }
+    if (cancelResponse) {
+      this.sendEvent({ type: "response.cancel" }, `reason=${reason}`);
+    }
+    for (const playbackItem of playbackItems) {
+      this.sendEvent(
+        {
+          type: "conversation.item.truncate",
+          item_id: playbackItem.itemId,
+          content_index: 0,
+          audio_end_ms: playbackItem.audioEndMs,
+        },
+        `reason=${reason} audioEndMs=${playbackItem.audioEndMs}`,
+      );
+    }
+    this.config.onClearAudio("barge-in");
+    if (reason === "barge-in") {
+      this.flushPendingResponseCreate();
+    }
   }
 
   protected buildSessionUpdate(): XaiRealtimeSessionUpdate {
     const cfg = this.config;
+    const { voice, inputTranscriptionModel, turnDetection } = XAI_REALTIME_CONVERSATION_DEFAULTS;
     const format = toOpenAICompatibleRealtimeAudioFormat(this.audioFormat);
     return {
       type: "session.update",
       session: {
         instructions: cfg.instructions,
-        voice: cfg.voice ?? "eve",
+        voice: cfg.voice ?? voice,
         output_modalities: ["audio"],
         turn_detection: {
           type: "server_vad",
-          threshold: cfg.vadThreshold ?? XAI_REALTIME_DEFAULT_VAD_THRESHOLD,
-          prefix_padding_ms: cfg.prefixPaddingMs ?? XAI_REALTIME_DEFAULT_PREFIX_PADDING_MS,
-          silence_duration_ms: cfg.silenceDurationMs ?? XAI_REALTIME_DEFAULT_SILENCE_DURATION_MS,
+          threshold: cfg.vadThreshold ?? turnDetection.threshold,
+          prefix_padding_ms: cfg.prefixPaddingMs ?? turnDetection.prefixPaddingMs,
+          silence_duration_ms: cfg.silenceDurationMs ?? turnDetection.silenceDurationMs,
         },
         audio: {
           input: {
             format,
-            transcription: { model: XAI_REALTIME_INPUT_TRANSCRIPTION_MODEL },
+            transcription: { model: inputTranscriptionModel },
           },
           output: { format },
         },
@@ -245,8 +237,6 @@ export abstract class XaiRealtimeVoiceProtocol {
     dedupeKey: string;
     reason: string;
   }): void {
-    // xAI pauses until every function call receives an output. Treat rejection as
-    // terminal and dedupe it before sending so replay cannot complete the call twice.
     this.deliveredToolCallKeys.add(params.dedupeKey);
     this.config.onEvent?.({
       direction: "server",
@@ -254,26 +244,15 @@ export abstract class XaiRealtimeVoiceProtocol {
       detail: `reason=${params.reason}`,
       itemId: params.itemId,
     });
-    this.submitToolResultNow(params.callId, { error: "Invalid tool arguments." });
-  }
-
-  private flushPendingResponseCreateAfterToolResults(): void {
-    if (this.pendingToolCallIds.size > 0 || this.continuingToolCallIds.size > 0) {
-      this.responseCreatePending = true;
-      return;
-    }
-    this.requestResponseCreate();
+    this.submitToolResultNow(params.callId, '{"error":"Invalid tool arguments."}');
   }
 
   protected requestResponseCreate(): void {
-    // xAI requires every parallel function output before one response.create, and
-    // relay playback must drain before the next response starts.
     if (
       this.responseActive ||
       this.responseCreateInFlight ||
       this.responseCancelInFlight ||
       this.markQueue.length > 0 ||
-      this.continuingToolCallIds.size > 0 ||
       this.pendingToolCallIds.size > 0
     ) {
       this.responseCreatePending = true;
@@ -301,7 +280,6 @@ export abstract class XaiRealtimeVoiceProtocol {
     this.assistantAudioItem = null;
     this.resetInputTranscripts();
     if (!options.preserveToolCallState) {
-      this.continuingToolCallIds.clear();
       this.pendingToolCallIds.clear();
       this.toolCallBuffers.clear();
       this.deliveredToolCallKeys.clear();
@@ -309,23 +287,16 @@ export abstract class XaiRealtimeVoiceProtocol {
     }
   }
 
-  protected emitAudioWithPlaybackMark(audio: Buffer): void {
-    // Playback marks gate the next response. Dropping one would invent an
-    // acknowledgement, so fail before delivering audio that cannot be tracked.
+  protected createPlaybackMark(): string {
     if (this.markQueue.length >= XAI_REALTIME_MAX_PENDING_PLAYBACK_MARKS) {
       throw new XaiRealtimePlaybackMarkOverflowError(
         `xAI realtime voice playback mark limit exceeded (${XAI_REALTIME_MAX_PENDING_PLAYBACK_MARKS})`,
       );
     }
     const markName = `audio-${randomUUID()}`;
-    this.config.onAudio(audio);
     this.markQueue.push(markName);
-    this.config.onMark?.(markName);
+    return markName;
   }
 
   protected abstract resetInputTranscripts(): void;
-  protected abstract handleEvent(
-    event: XaiRealtimeEvent,
-    connection: RealtimeVoiceSessionConnection,
-  ): void;
 }

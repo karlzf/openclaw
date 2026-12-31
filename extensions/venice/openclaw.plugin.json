@@ -1,10 +1,18 @@
 {
   "id": "venice",
+  "categories": ["models"],
+  "homepage": "https://venice.ai/",
+  "privacyPolicyUrl": "https://venice.ai/legal/privacy-policy",
+  "termsOfServiceUrl": "https://venice.ai/legal/tos",
   "activation": {
     "onStartup": false
   },
   "enabledByDefault": true,
   "providers": ["venice"],
+  "providerNames": {
+    "venice": "Venice"
+  },
+  "providerUsageProfileTypes": { "venice": ["api_key"] },
   "contracts": {
     "usageProviders": ["venice"]
   },
@@ -44,6 +52,9 @@
     ]
   },
   "modelCatalog": {
+    "modelsDev": {
+      "venice": "venice"
+    },
     "providers": {
       "venice": {
         "baseUrl": "https://api.venice.ai/api/v1",
